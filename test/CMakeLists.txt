@@ -39,6 +39,8 @@ add_fesom_test(test_io_decomp_gather 2)
 add_fesom_test(test_io_posix 1)
 add_fesom_test(test_vector_rotate 1)
 add_fesom_test(test_io_means 1)
+# linear equation of state (eos_linear; analytic patch, no external mesh)
+add_fesom_test(test_eos_linear 1)
 
 # Hybrid meshes (docs/plans/completed/2026-10-08-hybrid-meshes.md). The writable meshes live
 # under /work/ab0995/a270029/meshes. A test whose mesh (or IC file) is absent at configure

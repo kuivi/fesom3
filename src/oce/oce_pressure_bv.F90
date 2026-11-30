@@ -31,6 +31,14 @@ module oce_pressure_bv
     ! v1-dropped and UNGATED on pi (nzmin==1, full cells) — transcribed faithfully
     ! for the M2.11 cavity re-gate.
     !
+    ! LINEAR EOS (eos_linear, mod_param_phys; FESOM_F, the channel dwarf): the one dispatch
+    ! for every EOS use in this module. pressure_bv takes rho - density_0 =
+    ! eos_linear_rho(T, S) for the local rho of the hydrostatic integral and density_m_rho0
+    ! (both minus density_ref, as on the JM path), for the two-point N^2 and for dbsfc;
+    ! sw_alpha_beta_point (hence sw_alpha_beta, the N^2 spline path and compute_sigma_xy)
+    ! returns (eos_alpha, eos_beta). The hydrostatic integral, the splines, bvfreq_raw and
+    ! the smoother are shared with the JM path. eos_linear = .false. runs the JM code only.
+    !
     ! 1-rank only: smooth_nod's per-cycle exchange_nod(bvfreq) is a no-op here and
     ! is dropped (lifted with the other M1/M2 halo exchanges at M2.12). The three
     ! outputs are intent(inout) and NOT zeroed inside (FESOM2 pressure_bv does not
@@ -44,14 +52,14 @@ module oce_pressure_bv
     use mod_param_phys,  only: state_equation, N2smth_h, N2smth_hidx, N2_splines, &
                                scaling_ODM95, ODM95_Scr, ODM95_Sd, scaling_LDD97, &
                                LDD97_c, LDD97_rmin, LDD97_rmax, Fer_GM, Redi, Redi_Ktaper, &
-                               S_ref_anomaly
+                               S_ref_anomaly, eos_linear, eos_alpha, eos_beta, eos_tref, eos_sref
     use mod_partit,      only: t_partit
     use mod_part_bounds, only: owned_bounds, is_multirank
     use mod_halo,        only: exchange_nod
     implicit none
     private
     public :: pressure_bv, densityJM_components, insitu2pot
-    public :: sw_alpha_beta, compute_sigma_xy, compute_neutral_slope
+    public :: sw_alpha_beta, sw_alpha_beta_point, compute_sigma_xy, compute_neutral_slope
     public :: smooth_nod   ! area-weighted patch smoother (= FESOM2 smooth_nod3D); KPP smooth_blmc
 
 contains
@@ -93,6 +101,7 @@ contains
         real(kind=WP) :: bulk_up, bulk_dn, rho_surf
         real(kind=WP) :: rhopot(mesh%nl), bulk_0(mesh%nl), bulk_pz(mesh%nl)
         real(kind=WP) :: bulk_pz2(mesh%nl), rho(mesh%nl), dbsfc1(mesh%nl)
+        real(kind=WP) :: rho_lin(mesh%nl)   ! eos_linear: rho - density_0 per layer
         ! N2_splines scratch (one column)
         integer       :: n_sp, k_sp
         real(kind=WP) :: alpha_sp, beta_sp
@@ -125,54 +134,84 @@ contains
             bulk_pz2 = 0.0_WP
             rhopot   = 0.0_WP
 
-            !___________________________________________________________________
-            ! apply equation of state
-            do nz=nzmin, nzmax-1
-                t=temp(nz, node)
-                s=salt(nz, node)
-                call densityJM_components(t, s, bulk_0(nz), bulk_pz(nz), bulk_pz2(nz), rhopot(nz))
-            end do
-
-            !___________________________________________________________________
-            ! compute density for PGF
-            do nz=nzmin, nzmax-1
-                rho(nz) = bulk_0(nz) + mesh%Z_3d_n(nz,node)*(bulk_pz(nz) + mesh%Z_3d_n(nz,node)*bulk_pz2(nz))
-                rho(nz) = rho(nz)*rhopot(nz)/(rho(nz)+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))-density_ref(nz,node)
-                density_m_rho0(nz,node) = rho(nz)
-            end do
-
-            !___________________________________________________________________
-            ! M5a-3 (KPP): buoyancy difference wrt the surface (dbsfc, m/s2) — the bulk-Ri
-            ! numerator bldepth consumes. Bring the surface water adiabatically to depth nz
-            ! (rho_surf = surface bulk-modulus components evaluated at Z_3d_n(nz)), then
-            ! dbsfc1 = -g*(rho_surf - rho_full(nz))/rho_full(nz). Faithful to FESOM2
-            ! oce_ale_pressure_bv.F90:326-339 (filled there under mixing_kpp). !DIR$ NOVECTOR
-            ! keeps the divide scalar (L29): the oracle's dbsfc1 sits in the db_max-reduction
-            ! density loop (scalar); operands are the byte-matched density_m_rho0+density_ref,
-            ! so scalar-vs-scalar is exact. dbsfc1(nzmin)=0 (rho_surf==rho_full there).
-            if (present(dbsfc) .and. .not. ponly) then
-                !DIR$ NOVECTOR
+            if (eos_linear) then
+                !_______________________________________________________________
+                ! linear EOS: rho_lin = rho - density_0 (no pressure term). The local rho
+                ! (hydrostatic integral below) and density_m_rho0 are rho - density_ref as
+                ! on the JM path, summed so that density_ref = density_0 returns rho_lin
+                ! itself (density_0 - density_ref == 0 exactly).
                 do nz=nzmin, nzmax-1
-                    rho_surf = bulk_0(nzmin) + mesh%Z_3d_n(nz,node)*(bulk_pz(nzmin) + mesh%Z_3d_n(nz,node)*bulk_pz2(nzmin))
-                    rho_surf = rho_surf*rhopot(nzmin)/(rho_surf+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))
-                    dbsfc1(nz) = -g*(rho_surf - (density_m_rho0(nz,node)+density_ref(nz,node))) / (density_m_rho0(nz,node)+density_ref(nz,node))
-                end do
-                dbsfc1(nzmax) = dbsfc1(nzmax-1)
-                dbsfc(nzmin:nzmax, node) = dbsfc1(nzmin:nzmax)
-            end if
-
-            !___________________________________________________________________
-            ! fill density levels occupied by the cavity (nzmin>1; v1-dropped, ungated
-            ! on pi). Mass that corresponds to T/S at the cavity-ocean interface.
-            if (nzmin>1) then
-                t=temp(nzmin, node)
-                s=salt(nzmin, node)
-                do nz=1, nzmin-1
-                    call densityJM_components(t, s, bulk_0(nz), bulk_pz(nz), bulk_pz2(nz), rhopot(nz))
-                    rho(nz)= bulk_0(nz)   + mesh%Z_3d_n(nz,node)*(bulk_pz(nz)   + mesh%Z_3d_n(nz,node)*bulk_pz2(nz))
-                    rho(nz)=rho(nz)*rhopot(nz)/(rho(nz)+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))-density_ref(nz,node)
+                    rho_lin(nz) = eos_linear_rho(temp(nz, node), salt(nz, node))
+                    rho(nz) = rho_lin(nz) + (density_0 - density_ref(nz,node))
                     density_m_rho0(nz,node) = rho(nz)
                 end do
+                ! KPP dbsfc: the surface water brought to depth nz keeps its density (no
+                ! pressure term), so dbsfc1 = -g*(rho_full(nzmin) - rho_full(nz))/rho_full(nz)
+                if (present(dbsfc) .and. .not. ponly) then
+                    do nz=nzmin, nzmax-1
+                        dbsfc1(nz) = -g*(rho_lin(nzmin) - rho_lin(nz)) / (density_0 + rho_lin(nz))
+                    end do
+                    dbsfc1(nzmax) = dbsfc1(nzmax-1)
+                    dbsfc(nzmin:nzmax, node) = dbsfc1(nzmin:nzmax)
+                end if
+                ! cavity levels (nzmin>1): T/S of the cavity-ocean interface, as the JM path
+                if (nzmin>1) then
+                    do nz=1, nzmin-1
+                        rho_lin(nz) = eos_linear_rho(temp(nzmin, node), salt(nzmin, node))
+                        rho(nz) = rho_lin(nz) + (density_0 - density_ref(nz,node))
+                        density_m_rho0(nz,node) = rho(nz)
+                    end do
+                end if
+            else
+                !_______________________________________________________________
+                ! apply equation of state
+                do nz=nzmin, nzmax-1
+                    t=temp(nz, node)
+                    s=salt(nz, node)
+                    call densityJM_components(t, s, bulk_0(nz), bulk_pz(nz), bulk_pz2(nz), rhopot(nz))
+                end do
+
+                !_______________________________________________________________
+                ! compute density for PGF
+                do nz=nzmin, nzmax-1
+                    rho(nz) = bulk_0(nz) + mesh%Z_3d_n(nz,node)*(bulk_pz(nz) + mesh%Z_3d_n(nz,node)*bulk_pz2(nz))
+                    rho(nz) = rho(nz)*rhopot(nz)/(rho(nz)+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))-density_ref(nz,node)
+                    density_m_rho0(nz,node) = rho(nz)
+                end do
+
+                !_______________________________________________________________
+                ! M5a-3 (KPP): buoyancy difference wrt the surface (dbsfc, m/s2) — the bulk-Ri
+                ! numerator bldepth consumes. Bring the surface water adiabatically to depth nz
+                ! (rho_surf = surface bulk-modulus components evaluated at Z_3d_n(nz)), then
+                ! dbsfc1 = -g*(rho_surf - rho_full(nz))/rho_full(nz). Faithful to FESOM2
+                ! oce_ale_pressure_bv.F90:326-339 (filled there under mixing_kpp). !DIR$ NOVECTOR
+                ! keeps the divide scalar (L29): the oracle's dbsfc1 sits in the db_max-reduction
+                ! density loop (scalar); operands are the byte-matched density_m_rho0+density_ref,
+                ! so scalar-vs-scalar is exact. dbsfc1(nzmin)=0 (rho_surf==rho_full there).
+                if (present(dbsfc) .and. .not. ponly) then
+                    !DIR$ NOVECTOR
+                    do nz=nzmin, nzmax-1
+                        rho_surf = bulk_0(nzmin) + mesh%Z_3d_n(nz,node)*(bulk_pz(nzmin) + mesh%Z_3d_n(nz,node)*bulk_pz2(nzmin))
+                        rho_surf = rho_surf*rhopot(nzmin)/(rho_surf+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))
+                        dbsfc1(nz) = -g*(rho_surf - (density_m_rho0(nz,node)+density_ref(nz,node))) / (density_m_rho0(nz,node)+density_ref(nz,node))
+                    end do
+                    dbsfc1(nzmax) = dbsfc1(nzmax-1)
+                    dbsfc(nzmin:nzmax, node) = dbsfc1(nzmin:nzmax)
+                end if
+
+                !_______________________________________________________________
+                ! fill density levels occupied by the cavity (nzmin>1; v1-dropped, ungated
+                ! on pi). Mass that corresponds to T/S at the cavity-ocean interface.
+                if (nzmin>1) then
+                    t=temp(nzmin, node)
+                    s=salt(nzmin, node)
+                    do nz=1, nzmin-1
+                        call densityJM_components(t, s, bulk_0(nz), bulk_pz(nz), bulk_pz2(nz), rhopot(nz))
+                        rho(nz)= bulk_0(nz)   + mesh%Z_3d_n(nz,node)*(bulk_pz(nz)   + mesh%Z_3d_n(nz,node)*bulk_pz2(nz))
+                        rho(nz)=rho(nz)*rhopot(nz)/(rho(nz)+0.1_WP*mesh%Z_3d_n(nz,node)*real(state_equation,WP))-density_ref(nz,node)
+                        density_m_rho0(nz,node) = rho(nz)
+                    end do
+                end if
             end if
 
             !___________________________________________________________________
@@ -200,15 +239,23 @@ contains
             !___________________________________________________________________
             ! squared Brunt-Vaisala frequency N^2 (defined on full levels except the
             ! first and the last). N^2>0 stable, N^2<0 unstable stratification.
-            do nz=nzmin+1,nzmax-1
-                zmean   = 0.5_WP*sum(mesh%Z_3d_n(nz-1:nz, node))
-                bulk_up = bulk_0(nz-1) + zmean*(bulk_pz(nz-1) + zmean*bulk_pz2(nz-1))
-                bulk_dn = bulk_0(nz)   + zmean*(bulk_pz(nz)   + zmean*bulk_pz2(nz))
-                rho_up  = bulk_up*rhopot(nz-1) / (bulk_up + 0.1_WP*zmean*real(state_equation,WP))
-                rho_dn  = bulk_dn*rhopot(nz)   / (bulk_dn + 0.1_WP*zmean*real(state_equation,WP))
-                dz_inv  = 1.0_WP/(mesh%Z_3d_n(nz-1,node)-mesh%Z_3d_n(nz,node))
-                bvfreq(nz,node)  = -g*dz_inv*(rho_up-rho_dn)/density_0
-            end do
+            if (eos_linear) then
+                ! linear EOS: no pressure term, so both parcels keep their layer density
+                do nz=nzmin+1,nzmax-1
+                    dz_inv  = 1.0_WP/(mesh%Z_3d_n(nz-1,node)-mesh%Z_3d_n(nz,node))
+                    bvfreq(nz,node)  = -g*dz_inv*(rho_lin(nz-1)-rho_lin(nz))/density_0
+                end do
+            else
+                do nz=nzmin+1,nzmax-1
+                    zmean   = 0.5_WP*sum(mesh%Z_3d_n(nz-1:nz, node))
+                    bulk_up = bulk_0(nz-1) + zmean*(bulk_pz(nz-1) + zmean*bulk_pz2(nz-1))
+                    bulk_dn = bulk_0(nz)   + zmean*(bulk_pz(nz)   + zmean*bulk_pz2(nz))
+                    rho_up  = bulk_up*rhopot(nz-1) / (bulk_up + 0.1_WP*zmean*real(state_equation,WP))
+                    rho_dn  = bulk_dn*rhopot(nz)   / (bulk_dn + 0.1_WP*zmean*real(state_equation,WP))
+                    dz_inv  = 1.0_WP/(mesh%Z_3d_n(nz-1,node)-mesh%Z_3d_n(nz,node))
+                    bvfreq(nz,node)  = -g*dz_inv*(rho_up-rho_dn)/density_0
+                end do
+            end if
 
             !___________________________________________________________________
             ! N2_splines: overwrite the interior levels with the spline form
@@ -322,6 +369,15 @@ contains
                         + s_sqrt*(bss + t*(bsst + t*bsst2))            &
                              + s_abs* bss2)
     end subroutine densityJM_components
+
+    !===========================================================================
+    pure real(kind=WP) function eos_linear_rho(t, s)
+        ! The linear EOS (eos_linear): rho - density_0 [kg/m3] for temperature t [degC] and
+        ! the stored salinity s [psu] (+ S_ref_anomaly = absolute S, as the JM EOS uses).
+        ! No pressure dependence. With eos_beta = 0 the salinity term is an exact zero.
+        real(kind=WP), intent(in) :: t, s
+        eos_linear_rho = density_0*(-eos_alpha*(t - eos_tref) + eos_beta*((s + S_ref_anomaly) - eos_sref))
+    end function eos_linear_rho
 
     !===========================================================================
     subroutine smooth_nod(arr, N_smooth, mesh, partit)
@@ -527,9 +583,16 @@ contains
         ! horizontal one -- the neutral slope then divides like by like.
         ! t in ITS-90 degC (the 1.00024 IPTS-68 factor is applied here), s in psu, p in db
         ! (= depth in m, as the callers pass |Z|).
+        ! eos_linear: the constant coefficients (eos_alpha, eos_beta) of the linear EOS, for
+        ! every caller (sw_alpha_beta -> KPP, compute_sigma_xy; the N^2 spline path).
         real(kind=WP), intent(in)  :: t, s, p
         real(kind=WP), intent(out) :: alpha, beta
         real(kind=WP) :: t1, t1_2, t1_3, t1_4, p1, p1_2, p1_3, s35, s35_2, a_over_b
+        if (eos_linear) then
+            alpha = eos_alpha
+            beta  = eos_beta
+            return
+        end if
         t1 = t*1.00024_WP
         p1 = p
         t1_2 = t1*t1; t1_3 = t1_2*t1; t1_4 = t1_3*t1

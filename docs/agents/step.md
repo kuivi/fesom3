@@ -72,7 +72,7 @@ With `FESOM3_RK3=1` it hands the whole step to `step_oce_rk3` (line 123, section
 | # | Call (line in mod_step_oce.F90) | Kernel file | Output |
 |---|---|---|---|
 | 1 | `compute_vel_nodes` (133) | `src/oce/oce_ale.F90:61` | `dyn%uvnode`: element velocity averaged to vertices |
-| 2 | `pressure_bv` (142-154) | `src/oce/oce_pressure_bv.F90:60` | EOS (`densityJM_components`, :272), `density_m_rho0`, `hpressure`, N² `bvfreq` (smoothed by `smooth_nod`, :327); KPP also gets `dbsfc` |
+| 2 | `pressure_bv` (142-154) | `src/oce/oce_pressure_bv.F90:60` | EOS (`densityJM_components`, :272; or linear, §3.5), `density_m_rho0`, `hpressure`, N² `bvfreq` (smoothed by `smooth_nod`, :327); KPP also gets `dbsfc` |
 | 3 | PGF (163-170) | `src/oce/oce_pgf.F90` | linfs: `pressure_force_4_linfs_fullcell` (:49); zstar: `pressure_force_4_zxxxx_shchepetkin` (:87); `pgf_x`, `pgf_y` on elements |
 | 4 | `sw_alpha_beta`, `compute_sigma_xy`, `compute_neutral_slope` (181-192) | `oce_pressure_bv.F90:496`, `:559`, `:611` | only for KPP, GM or Redi |
 | 5 | `compute_shear2` (209) | `src/oce/oce_vert_spline.F90:157` | `shear2` for all mixing schemes (cubic splines with `FESOM3_SHEAR_SPLINES`) |
@@ -177,6 +177,23 @@ divergence of `uv*helem`, divided by the area; zstar spreads the surface change 
 (`src/oce/oce_wsplit.F90:40`). Without it `w_e = w`, `w_i = 0` (`wvel_split_off`, :642). Consumers of
 `w_i`: `impl_vert_visc_ale` (momentum), `adv_tra_vert_impl` (FCT tracers), `diff_ver_part_impl_ale`
 (non-FCT tracers). RK3 calls `vert_vel_ale` with `split=.false.` in stages 1-2.
+
+### 3.5 Equation of state: Jackett–McDougall or linear
+
+`src/oce/oce_pressure_bv.F90` holds the only EOS dispatch. By default (`eos_linear = .false.`,
+`src/params/mod_param_phys.F90`) everything runs the Jackett–McDougall split form
+(`densityJM_components`) and the McDougall (1987) `sw_alpha_beta_point`. With
+`eos_linear = .true.`, `pressure_bv` uses `eos_linear_rho` = rho − density_0 =
+density_0·(−`eos_alpha`·(T − `eos_tref`) + `eos_beta`·(S − `eos_sref`)) (no pressure term; S absolute,
++ `S_ref_anomaly`) for the local rho of the hydrostatic integral (hence `hpressure` and the linfs
+PGF), `density_m_rho0` (zstar PGF), the two-point N² (hence `bvfreq_raw` for `mo_convect` and the
+smoothed `bvfreq` for PP/KPP/TKE/GM/Redi) and KPP's `dbsfc`; `sw_alpha_beta_point` returns
+(`eos_alpha`, `eos_beta`), so `sw_alpha_beta` (KPP, `compute_sigma_xy`) and the N² spline path follow.
+`state_equation` is not used on the linear path. The defaults are `eos_alpha` = 2.5e-4 1/K,
+`eos_beta` = 0, `eos_tref` = 0 °C, `eos_sref` = 35 psu. Nobody reads them from the environment
+inside the library: a driver sets them in code (the channel driver from its own `FESOM3_EOS*`
+variables, with `density_ref = density_0`); the production and gate drivers do not set them, so
+their results are byte-identical to the code before. Test: `test_eos_linear` (analytic patch).
 
 ## 4. The RK3 step: `step_oce_rk3`
 
