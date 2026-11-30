@@ -1,0 +1,17 @@
+! Channel driver verification: daily snapshots at precision 8 (FESOM3_NAMELIST_IO_SNAP).
+! Used by V4 (zonal symmetry), V8 (rank-count agreement) and V9 (restart): float64 so that
+! differences at the SSH-solver level are visible.
+&nml_general
+  chunk_time = 1
+  compressor = 'none'
+  filesplit_freq = 'y'
+  vec_frame = 'native'
+/
+&nml_list
+  io_list = 'ssh   ', 1, 'd', 8, 'snap',
+            'temp  ', 1, 'd', 8, 'snap',
+            'u     ', 1, 'd', 8, 'snap',
+            'v     ', 1, 'd', 8, 'snap',
+            'w     ', 1, 'd', 8, 'snap',
+            'zeta  ', 1, 'd', 8, 'snap',
+/

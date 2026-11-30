@@ -1,0 +1,170 @@
+# The channel driver `fesom_channel` (idealised baroclinic channel)
+
+`src/drivers/fesom_channel.F90` runs the zonally re-entrant baroclinic channel of Danilov and Wang
+(2015, Ocean Modelling 93; "DW15"): unforced, ice-free, a meridional temperature gradient held by
+relaxation at the two walls, eddies from baroclinic instability. Its purpose is to compare meshes
+(uniform reference meshes against meshes with resolution transitions) and the two momentum
+advection forms under identical physics. It is a test driver: it builds its own state and does not
+change any library module. Everything below is in the first comment block of the file too.
+
+## Map
+
+| File | Role |
+|---|---|
+| `src/drivers/fesom_channel.F90` | the driver (setup, analytic IC, relaxation, output, restart, diagnostics) |
+| `tools/channel/run_channel.sbatch` | one run on one Levante node: the env block with every knob, restart folder, resume |
+| `tools/channel/make_channel_mesh.py`, `add_vertical.py`, `check_channel_mesh.py`, `partition.sh` | channel meshes and partitions (`tools/channel/README.md`) |
+| `tools/channel/verify/` | the driver's verification scripts (V3-V9) and their namelists; `zarr_np.py` reads the stores with numpy only |
+| `src/oce/oce_pressure_bv.F90`, `src/params/mod_param_phys.F90` | the linear EOS (`eos_linear`, `eos_alpha`, `eos_beta`, `eos_tref`, `eos_sref`), set by this driver |
+
+## 1. What a run does
+
+1. **Mesh.** `read_mesh(..., 0, 0, 0, FESOM3_CYCLIC_DEG, force_rotation=.false.)`: no rotation, the
+   cyclic length from the environment (default 40 deg). Then it checks the mesh and stops with a
+   message on: wall-flagged nodes (`nod2d.out` flag 1) whose median latitude per wall is more than
+   1e-6 deg from `FESOM3_CHANNEL_LAT_S/_N`, or any of them more than 0.1 deg away; a boundary edge
+   between unflagged nodes (the mesh is not periodic in L, or a flag is missing); a node longitude
+   outside [0, L); an element wider than L/4 after the cyclic wrap; no element across the seam;
+   seam elements more than twice as wide as the widest other element (L larger than the mesh period).
+2. **Physics**: linear EOS in T, T and S tracers (S uniform and passive), PP mixing
+   with constant background, instabmix, option-7 viscosity, quadratic drag, MUSCL + QR4C + FCT,
+   linfs (or zstar), CG SSH solve, AB2. No forcing (all fluxes zero), no ice, no GM/Redi, no
+   shortwave penetration.
+3. **Initial state** per node from geographic coordinates (owned and halo nodes alike, so every
+   partition gets the same field):
+   `T = T0 + T0y*y + T0z*z [+ ic_offset] + A sin(2 pi k lon/L) sin(pi (lat - lat_s)/(lat_n - lat_s))`,
+   `y = r_earth (lat - lat_mid)`, `z = Z_3d_n` (negative), `S = S0`, u = v = eta = 0.
+4. **Wall relaxation**, after every `step_oce`, on all local nodes (owned + halo) and wet levels:
+   `T = (T + dt r T_target)/(1 + dt r)`, `r = min(1, max(0, 1 - d/relax_deg))/relax_time`, d = latitude
+   distance to the nearer wall, `T_target` = the IC without perturbation and offset. `valuesold` is
+   not touched: the next step's `init_tracers_AB` builds `valuesAB` from the relaxed `values`. The
+   coefficient and update loops are `!DIR$ NOVECTOR`, so a node gets the same bits on every rank
+   (LESSONS L71B); the driver's halo check confirms it.
+5. **Vorticity** is recomputed with `relative_vorticity` after `step_oce` for both momentum forms
+   (with form 1 the array inside the momentum advection holds the start-of-step value).
+6. **Field output**: two `mod_io_means` objects in two folders, because one object cannot hold a
+   mean and a snapshot of the same name. Defaults: `<run>/out_means/` yearly float64
+   means of `ssh ssh2 temp temp2 w w2 wmid zeta zeta2 twmid u v u2 v2`; `<run>/out_snap/` 5-daily
+   float32 snapshots of `ssh temp u v w zeta`. Squares and products are formed by the driver at every
+   step. `FESOM3_NAMELIST_IO_MEANS/_SNAP` replace a list by a `namelist.io` (rows
+   `'<id>', freq, 'unit', precision, 'mean|snap'`). Extra ids: `salt`, `uv` (u*v), and the check
+   fields `chk_c`, `chk_c2`, `chk_a`, `chk_a2` (section 4). `u`, `v` are plain element scalars (the
+   mesh is not rotated). Means are written only at the end of their period.
+7. **Restart**: `FESOM3_RESTART=<dir>` turns checkpoints on. Unlike the production driver,
+   `FESOM3_RESTART_IN` defaults to `FESOM3_RESTART`, and the driver creates the folder: setting
+   `FESOM3_RESTART` alone makes a second launch resume. The registered set is the production one
+   (`restart_register_state`), with a zero sea-ice state allocated for the ice stores. The checkpoint of
+   a step is written after its relaxation, at the cadence `FESOM3_RESTART_LENGTH/_UNIT` (default 1 y)
+   and at the last step. A resumed launch keeps the loaded tracer histories and uses the production
+   guard (`lfirst` only on a cold start), and the SE/RK3/zstar resume branches of the production
+   driver.
+8. **Resumed launches write new folders**: field output keeps no restart state, so a launch that
+   starts from a checkpoint at clock `YYYY.DDD.SSSSS` writes into `out_means_r<YYYY.DDD.SSSSS>/`,
+   `out_snap_r<...>/` and `run_config_r<...>.txt`. Each output folder holds a `segment.txt`; the
+   driver stops instead of reusing a folder that has one, and stops if `run_config.txt` (cold start)
+   already exists in the run folder.
+9. **`run_config.txt`** (key = value): every effective value, the mesh path and wall check results,
+   the zbar list, dt, the git commit (`FESOM3_GIT`), the rank count, and the raw values of the
+   module-read knobs. Prefixes `run.`, `out.`, `mesh.` may differ between the runs of a comparison;
+   `grid.`, `time.`, `phys.`, `eos.`, `ic.`, `relax.`, `env.` must be equal except the knob being varied.
+10. **Diagnostics**: every `FESOM3_CHANNEL_DIAG_EVERY` steps (default one day) one line
+    `fesom_channel: step N clock YYYY.DDD.SSSSS day X max|uv|= max|eta|= max|w|= Tmin= Tmax= cflz= halo_dT= heat= relax_src= resid= resid/heat=`.
+    `heat` = sum of `T hnode areasvol` (owned nodes), `relax_src` = the cumulative relaxation source
+    since the launch, `resid = heat - heat0 - relax_src` (linfs: the surface advective leak plus
+    roundoff), `halo_dT` = max |T_halo - T_owner| after the relaxation (np > 1). A non-finite value stops
+    the run.
+
+## 2. Environment
+
+Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the template default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FESOM3_MESH_DIR` | (required) | mesh folder, `dist_<NP>/` at NP > 1 |
+| `FESOM3_MOMADV_OPT` | (required) | 1 vector invariant, 2 flux form |
+| `FESOM3_RVO_UPWIND` | 1.0 | vorticity upwind blend in [0, 1] (production value) |
+| `FESOM3_CHANNEL_RUN_DIR` | `.` | run folder: run_config, mesh diag, default output folders |
+| `FESOM3_CYCLIC_DEG` | 40 | cyclic length L [deg] |
+| `FESOM3_CHANNEL_LAT_S`, `_LAT_N` | 29.9151593474, 44.9122610802 | canonical wall latitudes |
+| `FESOM3_STEP_PER_DAY` | 144 | dt = 86400 / value |
+| `FESOM3_START_CLOCK` | `0 1 1` | cold-start clock "sec day year" (noleap calendar) |
+| `FESOM3_RUN_LENGTH`, `_RUN_UNIT` | 5, y | run length from the launch's clock (y, m, d, s) |
+| `FESOM3_NSTEPS` | | step count of the launch (overrides the run length) |
+| `FESOM3_WHICH_ALE` | linfs | linfs or zstar |
+| `FESOM3_EOS` | linear | linear or jm |
+| `FESOM3_EOS_ALPHA`, `_BETA` | 2.5e-4, 0 | 1/K, 1/psu |
+| `FESOM3_EOS_TREF`, `_SREF` | T0, S0 | reference T and S of the linear EOS |
+| `FESOM3_CHANNEL_T0`, `_T0Y`, `_T0Z` | 20, -0.5e-5, 8e-3 | initial T [C], dT/dy [K/m], dT/dz [K/m] |
+| `FESOM3_CHANNEL_S0` | 35 | salinity |
+| `FESOM3_CHANNEL_IC_OFFSET` | 0 | uniform T offset of the IC only (relaxation test) |
+| `FESOM3_CHANNEL_PERT_AMP`, `_PERT_K` | 0.05, 10 | perturbation amplitude [K], waves per L |
+| `FESOM3_CHANNEL_RELAX` | 1 | 1 on, 0 off |
+| `FESOM3_CHANNEL_RELAX_DAYS`, `_RELAX_DEG` | 3, 1.5 | relaxation time at the wall [d], zone width [deg] |
+| `FESOM3_CD` | 0.001 | bottom drag |
+| `FESOM3_VISC_GAMMA0`, `_GAMMA1`, `_GAMMA2` | 0.003, 0.1, 0.285 | option-7 viscosity |
+| `FESOM3_VISC_GAMMA0_H`, `_GAMMA1_H` | 0, 0 | harmonic part |
+| `FESOM3_MIX_PP`, `FESOM3_A_VER`, `FESOM3_K_VER` | 0.01, 1e-4, 1e-5 | PP coefficient, background viscosity and diffusivity |
+| `FESOM3_INSTABMIX_KV` | 0.1 | convective mixing coefficient |
+| `FESOM3_CHANNEL_OUT_MEANS`, `_OUT_SNAP` | `<run>/out_means`, `<run>/out_snap` | output folders, `off` disables one |
+| `FESOM3_NAMELIST_IO_MEANS`, `_IO_SNAP` | built-in lists | `namelist.io` per object |
+| `FESOM3_CHANNEL_MESHDIAG` | 1 | write `<run>/fesom.mesh.diag.zarr` if missing |
+| `FESOM3_CHANNEL_DIAG_EVERY` | steps per day | diagnostics cadence [steps] |
+| `FESOM3_RESTART` | | checkpoint folder; turns restarts on; created by the driver |
+| `FESOM3_RESTART_IN` | `FESOM3_RESTART` | where a launch looks for a checkpoint |
+| `FESOM3_RESTART_LENGTH`, `_UNIT` | 1, y | checkpoint cadence (y, m, d, h, s) |
+| `FESOM3_GIT` | unknown | code commit recorded in run_config |
+
+Read by library modules as in every driver (recorded raw in run_config `env.*`): `FESOM3_SSH_PRECOND`,
+`_SSH_SOLTOL`, `_SSH_MAXITER`, `FESOM3_SSH_SE`, `FESOM3_RK3`, `FESOM3_LINFS_CONSERVE`,
+`FESOM3_SHARED_SYNC`, `FESOM3_RESTART_ZSTAR_EXACT`, the output and restart chunking knobs. The
+production presence switches (`FESOM3_FER_GM`, `_REDI`, `_MIX_KPP`, `_MIX_TKE`, `_SW_PENE`, `_WSPLIT`,
+`_OUTPUT`, `_IC_FILE`, `_FORCING_DIR`, `_N2_SPLINES`) are not read; the driver warns when one is set.
+Numbers that do not parse, `FESOM3_WHICH_ALE` other than linfs/zstar and `FESOM3_EOS` other than
+linear/jm stop the run.
+
+## 3. Running
+
+```bash
+# one run on a compute node (128 ranks; the mesh needs dist_128/)
+sbatch tools/channel/run_channel.sbatch q4_m1 /work/ab0995/a270126/projects/fesom3/meshes/uni_q4 1
+# the same command again resumes from <run>/restart and writes out_*_r<tag>/
+# override any knob by exporting it before sbatch, e.g. FESOM3_STEP_PER_DAY=216
+```
+
+The run folder is `/work/ab0995/a270126/projects/fesom3/runs/<experiment>/` (run.log, run_config,
+`fesom.mesh.diag.zarr`, `out_means/`, `out_snap/`, `restart/`). The executable is
+`builds/intel_dp_drv/bin/fesom_channel` unless `FESOM3_CHANNEL_BIN` is set.
+
+## 4. Verification scripts (`tools/channel/verify/`, `module load python3`)
+
+| Script | Check |
+|---|---|
+| `v3_rest.py <run>` | rest state stays at rest (max|uv| from run.log) |
+| `v4_zonal.py <run>` | zonal symmetry of every snapshot field; moment path (chk fields, no negative variances) |
+| `v6_budget.py <run>...` | heat change = relaxation source + residual, a table every `--every` days (default 5), the step cost from the run's TIMING block; for a linfs run with float64 snapshots, the residual against the heat of the free-surface layer `int(T_top eta area)` |
+| `v7_relax.py <run>` | decay of an IC offset at the walls against the discrete and continuous laws; unrelaxed nodes unchanged to 1e-10 K (the roundoff floor after n steps is about n eps T) |
+| `v8_mpi.py <np1> <np2> <np16>` | agreement across rank counts; halo equality |
+| `v9_restart.py <straight> <split>` | bitwise checkpoint and snapshot equality after a resume |
+| `v5_instab.py <run>` | the 1/12-deg run: completes, jet > 1 m/s and eddies (eddy RMS of ssh > 0.05 m) within half a year, from run.log and the 5-day snapshots |
+
+The checks that read output need float64 snapshots and means: `namelist.io.snap8_1d`,
+`namelist.io.means8_1d` in the same folder.
+
+## 5. Traps
+
+- **One output object per folder and per kind.** A name may appear once per object; the moments and
+  the snapshots are separate objects.
+- **Means are written at the end of a period only.** A run that stops mid-year writes no yearly
+  mean for that year; a resumed launch starts its means from zero in a new folder.
+- **Precision 8 for moments.** float32 accumulation destroys `<x2> - <x>2` on a 20 C background
+  (the `chk_a` field shows it: its variance 5e-7 is below float32 resolution at 400).
+- **Relax all local nodes, never exchange afterwards.** The pointwise update keeps halo copies equal
+  only because the arithmetic is the same on every rank; a vectorised loop would break that.
+- **A launch that dies before its first checkpoint** leaves `run_config.txt` but no
+  `restart/restart.latest`: the next launch would cold-start, finds `run_config.txt` and stops.
+  Remove the run folder (or use a new experiment name) and start again.
+- **Diagnostics and the heat budget restart with each launch.** `day` in the diagnostics line counts
+  from the launch, `relax_src` and `resid` from the launch's own heat content; the `clock` stamp is the
+  model time.
+- **The wall check uses the canonical latitudes.** A mesh with other walls needs
+  `FESOM3_CHANNEL_LAT_S/_N`, and runs with different walls are not comparable.
