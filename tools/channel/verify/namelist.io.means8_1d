@@ -1,0 +1,28 @@
+! Channel driver verification: daily means at precision 8 of every built-in moment plus
+! the moment-path check fields chk_c, chk_c2, chk_a, chk_a2 (FESOM3_NAMELIST_IO_MEANS). Used by V4.
+&nml_general
+  chunk_time = 1
+  compressor = 'none'
+  filesplit_freq = 'y'
+  vec_frame = 'native'
+/
+&nml_list
+  io_list = 'ssh   ', 1, 'd', 8, 'mean',
+            'ssh2  ', 1, 'd', 8, 'mean',
+            'temp  ', 1, 'd', 8, 'mean',
+            'temp2 ', 1, 'd', 8, 'mean',
+            'w     ', 1, 'd', 8, 'mean',
+            'w2    ', 1, 'd', 8, 'mean',
+            'wmid  ', 1, 'd', 8, 'mean',
+            'twmid ', 1, 'd', 8, 'mean',
+            'zeta  ', 1, 'd', 8, 'mean',
+            'zeta2 ', 1, 'd', 8, 'mean',
+            'u     ', 1, 'd', 8, 'mean',
+            'v     ', 1, 'd', 8, 'mean',
+            'u2    ', 1, 'd', 8, 'mean',
+            'v2    ', 1, 'd', 8, 'mean',
+            'chk_c ', 1, 'd', 8, 'mean',
+            'chk_c2', 1, 'd', 8, 'mean',
+            'chk_a ', 1, 'd', 8, 'mean',
+            'chk_a2', 1, 'd', 8, 'mean',
+/

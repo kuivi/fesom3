@@ -143,3 +143,15 @@ Problems in the code itself, found while reading it (not run, not fixed).
    every rank (:363-369). Consequence: at np > 1 only the ranks that own a bad node report and stop;
    what the other ranks do then depends on the MPI launcher (the
    rank-local detection and stop are certain; a hang is not claimed).
+6. **A checkpoint and its clock are published separately, and a resume does not compare them.** At a
+   checkpoint the production driver calls `restart_write` (which ends by pointing `restart.latest` at
+   the new folder) and then, on rank 0, `clock_finish` (`src/drivers/fesom_lifecycle_native_mr.F90:1148-1149`).
+   A resume reads the two independently: `clock_init` the `.clock`, `restart_read` the folder named by
+   `restart.latest`, and `restart_read` compares only the seconds of the day, as a warning
+   (`src/io/mod_io_restart.F90:1011-1017`). Consequence: a launch killed between the two calls leaves
+   the new state with the previous clock; at yearly checkpoints both have 0 s, so the next launch
+   resumes one year early in model time without a message, and its outputs and later checkpoints carry
+   the wrong dates. The channel driver inherited the
+   sequence; `fesom_channel` now stops on such a mismatch (`check_clock_vs_checkpoint`,
+   [channel.md](channel.md) section 1 item 7). The production driver is unchanged
+   (from the code; not reproduced with the production driver).

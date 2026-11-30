@@ -48,7 +48,7 @@ src/ice/      sea ice: EVP/mEVP, FCT, thermodynamics, ice-ocean coupling, ice st
 src/forcing/  atmospheric forcing read and interpolation, bulk formulae, runoff/SSS climatologies
 src/io/       Zarr writer, output means, mesh-diag store, restart, decomposition, netCDF, POSIX shims
 src/step/     the ocean step: step_oce (AB2), step_oce_rk3, mod_model (analytic driver only)
-src/drivers/  one program per file (34): the production driver, gates, smoke tests
+src/drivers/  one program per file (35): the production driver, gates, smoke tests, the channel driver
 mesh_part/    fesom_ini: FESOM2's mesh partitioner (METIS 5.1.0 in lib/metis-5.1.0)
 test/         ctest unit and integration tests (test_*.F90, test/CMakeLists.txt)
 tools/        gate scripts, sbatch examples, diff tools, tools/mesh/ Python mesh tools
@@ -93,6 +93,7 @@ Key modules, one line each:
 | `src/io/mod_io_restart.F90` | checkpoints (one Zarr store per field + `checkpoint.json`) |
 | `src/drivers/fesom_lifecycle_native_mr.F90` | **the production driver** (any rank count) |
 | `src/drivers/fesom_conserve.F90` | the conservation and no-leakage gate driver (unforced, optional ice) |
+| `src/drivers/fesom_channel.F90` | the idealised baroclinic channel (no rotation, cyclic length from env; [channel.md](docs/agents/channel.md)) |
 
 The other drivers: `fesom_lifecycle*` (earlier lifecycle variants), `fesom_*dump*` (gate drivers that
 write dumps, most of them written for the retired FESOM2 byte-gates), `fesom_*smoke`,
@@ -251,6 +252,7 @@ PGF → slopes (KPP/GM/Redi) → `compute_shear2` → mixing (PP/KPP/TKE) + `mo_
 | tests, gates, how to check a change | [docs/agents/testing.md](docs/agents/testing.md) |
 | input files, output, mesh-diag store, restart | [docs/agents/io.md](docs/agents/io.md) |
 | where the docs disagree with the code; open code problems | [docs/agents/doc-drift.md](docs/agents/doc-drift.md) |
+| the idealised channel driver `fesom_channel`: knobs, output, restart, verification | [docs/agents/channel.md](docs/agents/channel.md) |
 
 LESSONS entries are not in numerical order in the file; search for `## L<n> `.
 
@@ -295,10 +297,11 @@ LESSONS entries are not in numerical order in the file; search for `## L<n> `.
 12. **`dt` is fixed at setup.** `init_stiff_mat_ale` and `ice_setup` take `dt` once
     (driver lines 312-321, 657, 662). In the production driver, change the step with
     `FESOM3_STEP_PER_DAY`, not by editing `dt` later; every other driver has `dt` fixed in code.
-13. **Hardcoded geometry.** All 28 drivers that read a mesh file call
+13. **Hardcoded geometry.** All drivers that read a mesh file except `fesom_channel` (28 of 29) call
     `read_mesh(..., 50, 15, -90, 360, force_rotation=.true.)`:
     rotated grid with the pole at 50/15/−90 and a 360° cyclic length. A regional or channel mesh needs
-    a code change there (see [mesh.md](docs/agents/mesh.md)).
+    a code change there (see [mesh.md](docs/agents/mesh.md)); `fesom_channel` reads the mesh unrotated
+    with the cyclic length `FESOM3_CYCLIC_DEG` ([channel.md](docs/agents/channel.md)).
 14. **zstar restarts are bitwise only with `FESOM3_RESTART_ZSTAR_EXACT=1`** on both runs. An SE
     checkpoint read with SE off silently ignores the SE stores. Keep M and χ fixed in an SE restart
     chain (IMPLEMENTATION.md §14).
@@ -361,5 +364,5 @@ allocation and options (`opt_visc = 7`) → initial state → physics blocks →
 
 ## 10. Doc drift found
 
-34 places where the human docs or code comments disagree with the code, plus five code problems found
-while writing this guide, are listed in [docs/agents/doc-drift.md](docs/agents/doc-drift.md).
+34 places where the human docs or code comments disagree with the code, plus six code problems
+are listed in [docs/agents/doc-drift.md](docs/agents/doc-drift.md).

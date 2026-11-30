@@ -265,6 +265,12 @@ contains
             end do
         end if
         if (is_multirank(partit)) call allreduce_sum(s_old, partit)
+        ! an exactly zero global residual (x0 solves it, e.g. a rest state with rhs = 0) gave al = 0/0
+        if (s_old == 0.0_WP_full) then
+            if (present(n_iter)) n_iter = 0
+            if (is_multirank(partit)) call exchange_nod(x, partit)
+            return
+        end if
 
         !__________________________________________________________________
         ! iterations

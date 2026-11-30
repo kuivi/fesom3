@@ -120,7 +120,10 @@ So `uv_rhsAB` carries Coriolis **and** advection of the previous step. The SE fo
 3. `solve_ssh_ale` (`src/oce/oce_ssh_solve.F90:86`): preconditioner on the first call
    (`ssh_solve_preconditioner`, :144: Jacobi, or block IC(0) with `FESOM3_SSH_PRECOND=ic0`,
    `src/oce/oce_ssh_ic0.F90`), then `ssh_solve_cg` (:205). Each CG iteration does one
-   `exchange_nod` and `allreduce_sum` calls. Then `exchange_nod(d_eta)`.
+   `exchange_nod` and `allreduce_sum` calls. Then `exchange_nod(d_eta)`. If the global initial
+   residual r0·z0 is exactly 0 (the initial guess solves the system, e.g. a rest state with
+   `ssh_rhs = 0`), `ssh_solve_cg` returns the initial guess after 0 iterations; before this guard the
+   first iteration computed 0/0 and stopped the run under `-fpe0` (found by the channel driver's V3).
 4. `update_vel` (`src/oce/oce_ale.F90:118`): `uv += uv_rhs − g·theta·dt·∇d_eta`; at np > 1
    `exchange_elem_shared(uv)` (unless `FESOM3_SHARED_SYNC=0`) then `exchange_elem(uv)`.
 5. `compute_hbar_ale` (`oce_ale.F90:182`): `ssh_rhs_old` = divergence of the new transport,

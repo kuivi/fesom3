@@ -13,6 +13,8 @@ program test_ssh_ic0
     !   C6 solve_ssh_ale with FESOM3_SSH_PRECOND=ic0 converges to x for b = A x on the full matrix
     !      (all ranks), as test_ssh_stiff S7 with Jacobi; the ctest cases set the variable, without
     !      it C6 checks the Jacobi path
+    !   C7 solve_ssh_ale with b = 0 from x0 = 0 returns x = 0 after 0 iterations (an exactly zero
+    !      residual once gave 0/0 in the CG)
     use mpi
     use test_util,     only: setup_test_mesh, check, finish, max_all, hval, set_depths
     use mod_precision, only: WP, WP_full
@@ -122,6 +124,13 @@ program test_ssh_ic0
     if (partit%mype == 0) write(*,'(a,i0,a,es10.2)') 'C6 solve_ssh_ale iterations=', n_iter, ' max rel error: ', err
     call check(n_iter < dyn%solverinfo%maxiter, 'C6 solve_ssh_ale converges', partit%mype)
     call check(err < 1.0e-8_WP, 'C6 solve_ssh_ale solution', partit%mype)
+    ! C7: b = 0 from x0 = 0 (a rest state): x = 0 after 0 iterations, no 0/0 trap
+    dyn%ssh_rhs = 0.0_WP; dyn%d_eta = 0.0_WP
+    call solve_ssh_ale(dyn, mesh, n_iter, partit)
+    err = maxval(abs(dyn%d_eta(1:nNodL)))
+    call max_all(err, partit)
+    if (partit%mype == 0) write(*,'(a,i0,a,es10.2)') 'C7 zero rhs: solve_ssh_ale iterations=', n_iter, ' max|x|: ', err
+    call check(n_iter == 0 .and. err == 0.0_WP, 'C7 zero rhs gives x = 0 after 0 iterations', partit%mype)
 
     call finish(partit, 'test_ssh_ic0')
 
