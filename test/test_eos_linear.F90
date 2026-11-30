@@ -16,6 +16,16 @@ program test_eos_linear
     !      -g*Z*(-alpha*dT/dx + beta*dS/dx) (and y), beta = 0 and beta /= 0
     !   E5 sw_alpha_beta (every node and level) and sw_alpha_beta_point return exactly
     !      (eos_alpha, eos_beta)
+    !   E6 curved column (T, and S with beta /= 0, quadratic in z): splines off -> the two-point
+    !      N^2 (closed form), splines on -> the natural cubic spline N^2 at the interfaces,
+    !      computed here with the second-derivative form of the spline (the module uses the
+    !      knot-slope form). The two differ by a printed margin, so a bypassed spline overwrite
+    !      (or a spline that ignores N2_splines) fails. Precondition: the module's monotonicity
+    !      limiter is inactive on this profile (checked from the test's own knot slopes).
+    !   E7 horizontally varying stratification (dT/dz differs per column): bvfreq_raw = the
+    !      unsmoothed analytic N^2 of each column (splines off and on); the smoothed bvfreq
+    !      differs from it by a printed margin and stays inside the range of the raw values (a
+    !      positive-weight average). A raw copy taken after the smoother, or no smoothing, fails.
     ! Teeth: every check runs once more with eos_linear = .false. (the Jackett-McDougall path,
     ! the code before the linear branch) and must fail there by a wide margin.
     use test_util,         only: check, finish
@@ -47,6 +57,10 @@ program test_eos_linear
     ! is still 5e8 below the JM-path error.
     real(kind=WP), parameter :: TOL_PGF = 1.0e-10_WP
     real(kind=WP), parameter :: TEETH = 1.0e-3_WP     ! relative error the JM path must exceed
+    ! E6 curvature [K/m^2, psu/m^2]: dT/dz = TZ + 2*TZZ*z stays > 0 (3.5e-3 at the bottom), dS/dz < 0
+    real(kind=WP), parameter :: TZZ = 3.0e-6_WP, SZZ = -3.0e-7_WP
+    ! E6/E7: the margin the compared paths must differ by (relative to max |N^2|)
+    real(kind=WP), parameter :: MARGIN_MIN = 1.0e-4_WP
 
     integer, parameter :: NL = 13                      ! 12 layers, 10 m at the top, x1.3 per layer
     type(t_partit) :: partit, p
@@ -54,8 +68,8 @@ program test_eos_linear
     integer        :: mype, nod, k
     real(kind=WP), allocatable :: x(:), y(:), rref(:,:)
     real(kind=WP), allocatable :: rho(:,:), hp(:,:), bv(:,:), bvr(:,:), db(:,:)
-    real(kind=WP) :: dz(NL-1), depth, err
-    logical :: sp
+    real(kind=WP) :: dz(NL-1), depth, err, bet, e_off, e_on, margin
+    logical :: sp, lim_ok, in_range
 
     call par_init(partit)
     mype = partit%mype
@@ -110,6 +124,21 @@ program test_eos_linear
     call check(err <= TOL_PGF, 'E4 horizontal PGF from hpressure, beta /= 0', mype)
     err = e5_alpha_beta()
     call check(err == 0.0_WP, 'E5 sw_alpha_beta and sw_alpha_beta_point return (eos_alpha, eos_beta)', mype)
+    do k = 0, 1
+        bet = merge(B_T, 0.0_WP, k == 1)
+        call e6_curved(bet, e_off, e_on, margin, lim_ok)
+        call check(lim_ok, 'E6 precondition '//betatag(bet)//': the spline limiter is inactive on the profile', mype)
+        call check(e_off <= TOL, 'E6 curved column '//betatag(bet)//', splines off: two-point N^2, raw and smoothed', mype)
+        call check(e_on <= TOL, 'E6 curved column '//betatag(bet)//', splines on: spline N^2, raw and smoothed', mype)
+        call check(margin > MARGIN_MIN, 'E6 '//betatag(bet)//': spline and two-point N^2 differ (non-vacuous)', mype)
+    end do
+    do k = 0, 1
+        sp = (k == 1)
+        call e7_smoothing(sp, e_off, margin, in_range)
+        call check(e_off <= TOL, 'E7 varying N^2, splines '//onoff(sp)//': bvfreq_raw = unsmoothed analytic', mype)
+        call check(margin > MARGIN_MIN, 'E7 varying N^2, splines '//onoff(sp)//': smoothing changes bvfreq', mype)
+        call check(in_range, 'E7 varying N^2, splines '//onoff(sp)//': smoothed bvfreq inside the raw range', mype)
+    end do
 
     !--- teeth: the same checks on the Jackett-McDougall path must fail ---
     if (mype == 0) write(*,'(a)') 'test_eos_linear: teeth (eos_linear = .false.)'
@@ -123,6 +152,16 @@ program test_eos_linear
     call check(e4_pgf(0.0_WP, jm=.true.) > TEETH, 'E4 teeth, beta = 0', mype)
     call check(e4_pgf(B_T, jm=.true.) > TEETH, 'E4 teeth, beta /= 0', mype)
     call check(e5_alpha_beta(jm=.true.) > TEETH, 'E5 teeth', mype)
+    do k = 0, 1
+        bet = merge(B_T, 0.0_WP, k == 1)
+        call e6_curved(bet, e_off, e_on, margin, lim_ok, jm=.true.)
+        call check(e_off > TEETH .and. e_on > TEETH, 'E6 teeth '//betatag(bet), mype)
+    end do
+    do k = 0, 1
+        sp = (k == 1)
+        call e7_smoothing(sp, e_off, margin, in_range, jm=.true.)
+        call check(e_off > TEETH, 'E7 teeth, splines '//onoff(sp), mype)
+    end do
 
     call finish(partit, 'test_eos_linear')
 
@@ -310,5 +349,157 @@ contains
         end do
         if (mype == 0) write(*,'(a,es10.2)') 'test_eos_linear: E5 max rel deviation of alpha/beta', emax
     end function e5_alpha_beta
+
+    character(len=9) function betatag(b)
+        real(kind=WP), intent(in) :: b
+        betatag = merge('beta /= 0', 'beta =  0', b /= 0.0_WP)
+    end function betatag
+
+    !===========================================================================
+    subroutine natural_spline_slope(n, x, q, xi, d, gk)
+        ! Natural cubic spline through (x(k), q(k)), k = 1..n, in the second-derivative form:
+        !   h(k-1) c2(k-1) + 2 (h(k-1)+h(k)) c2(k) + h(k) c2(k+1) = 6 (delta(k) - delta(k-1)),
+        !   c2(1) = c2(n) = 0, solved by Gaussian elimination; then the derivative at xi(k) in
+        !   [x(k), x(k+1)] and at the knots (gk). Independent of oce_vert_spline (knot-slope form).
+        integer,       intent(in)  :: n
+        real(kind=WP), intent(in)  :: x(n), q(n), xi(n-1)
+        real(kind=WP), intent(out) :: d(n-1), gk(n)
+        real(kind=WP) :: h(n-1), del(n-1), c2(n), a(n,n), r(n), f
+        integer :: k, i
+        do k = 1, n-1
+            h(k) = x(k+1) - x(k); del(k) = (q(k+1) - q(k))/h(k)
+        end do
+        a = 0.0_WP; r = 0.0_WP
+        a(1,1) = 1.0_WP; a(n,n) = 1.0_WP
+        do k = 2, n-1
+            a(k,k-1) = h(k-1); a(k,k) = 2.0_WP*(h(k-1) + h(k)); a(k,k+1) = h(k)
+            r(k) = 6.0_WP*(del(k) - del(k-1))
+        end do
+        do k = 1, n-1                       ! elimination (no pivoting: diagonally dominant)
+            do i = k+1, n
+                f = a(i,k)/a(k,k)
+                a(i,k:n) = a(i,k:n) - f*a(k,k:n); r(i) = r(i) - f*r(k)
+            end do
+        end do
+        do k = n, 1, -1
+            c2(k) = (r(k) - sum(a(k,k+1:n)*c2(k+1:n)))/a(k,k)
+        end do
+        do k = 1, n-1
+            d(k) = -c2(k)*(x(k+1) - xi(k))**2/(2.0_WP*h(k)) + c2(k+1)*(xi(k) - x(k))**2/(2.0_WP*h(k)) &
+                   + del(k) - h(k)*(c2(k+1) - c2(k))/6.0_WP
+            gk(k) = del(k) - h(k)*(2.0_WP*c2(k) + c2(k+1))/6.0_WP
+        end do
+        gk(n) = del(n-1) + h(n-1)*(c2(n-1) + 2.0_WP*c2(n))/6.0_WP
+    end subroutine natural_spline_slope
+
+    logical function limiter_inactive(n, x, q, gk)
+        ! oce_vert_spline's Fritsch-Carlson/Hyman clamp leaves the knot slope gk(k) alone iff
+        ! the adjacent secants have one sign, gk has it too, and |gk| <= 3*min |secant|
+        integer,       intent(in) :: n
+        real(kind=WP), intent(in) :: x(n), q(n), gk(n)
+        real(kind=WP) :: dl, dr
+        integer :: k
+        limiter_inactive = .true.
+        do k = 1, n
+            dl = (q(max(k,2)) - q(max(k,2)-1))/(x(max(k,2)) - x(max(k,2)-1))
+            dr = (q(min(k,n-1)+1) - q(min(k,n-1)))/(x(min(k,n-1)+1) - x(min(k,n-1)))
+            if (dl*dr <= 0.0_WP .or. gk(k)*dr <= 0.0_WP .or. &
+                abs(gk(k)) > 3.0_WP*min(abs(dl), abs(dr))) limiter_inactive = .false.
+        end do
+    end function limiter_inactive
+
+    !===========================================================================
+    subroutine e6_curved(beta, e_off, e_on, margin, limiter_ok, jm)
+        ! quadratic T (and S) in z, horizontally uniform: two-point vs spline N^2
+        real(kind=WP),     intent(in)  :: beta
+        real(kind=WP),     intent(out) :: e_off, e_on, margin
+        logical,           intent(out) :: limiter_ok
+        logical, optional, intent(in)  :: jm
+        real(kind=WP), allocatable :: T(:,:), S(:,:)
+        real(kind=WP) :: tp(NL), sp_(NL), xc(NL-1), xi(NL-2), tc(NL-1), sc(NL-1)
+        real(kind=WP) :: dtd(NL-2), dsd(NL-2), gt(NL-1), gs(NL-1), z1, z2, scale
+        integer :: n, nz
+        call set_eos(beta, jm)
+        allocate(T(NL-1, m%nod2D), S(NL-1, m%nod2D))
+        do nz = 1, NL-1
+            z1 = real(m%Z(nz), WP)
+            tc(nz) = T0 + TZ*z1 + TZZ*z1**2
+            sc(nz) = S0 + SZ*z1 + SZZ*z1**2
+            xc(nz) = -z1
+        end do
+        do n = 1, m%nod2D
+            T(:, n) = tc; S(:, n) = sc
+        end do
+        ! two-point N^2 (closed form of the centre-to-centre difference), levels 2..NL-1
+        do nz = 2, NL-1
+            z1 = real(m%Z(nz-1), WP); z2 = real(m%Z(nz), WP)
+            tp(nz) = g*(A_T*(TZ + TZZ*(z1 + z2)) - beta*(SZ + SZZ*(z1 + z2)))
+        end do
+        tp(1) = tp(2); tp(NL) = tp(NL-1)
+        ! spline N^2 at the interfaces zbar(2..NL-1): g*(beta*dS/dx - alpha*dT/dx), x = depth
+        do nz = 1, NL-2
+            xi(nz) = -real(m%zbar(nz+1), WP)
+        end do
+        call natural_spline_slope(NL-1, xc, tc, xi, dtd, gt)
+        call natural_spline_slope(NL-1, xc, sc, xi, dsd, gs)
+        limiter_ok = limiter_inactive(NL-1, xc, tc, gt)
+        if (beta /= 0.0_WP) limiter_ok = limiter_ok .and. limiter_inactive(NL-1, xc, sc, gs)
+        do nz = 2, NL-1
+            sp_(nz) = g*(beta*dsd(nz-1) - A_T*dtd(nz-1))
+        end do
+        sp_(1) = sp_(2); sp_(NL) = sp_(NL-1)
+        scale = maxval(abs(tp))
+        margin = maxval(abs(sp_ - tp))/scale
+        call run_pbv(T, S, .false.)
+        e_off = 0.0_WP
+        do n = 1, m%nod2D
+            e_off = max(e_off, maxval(abs(bvr(:, n) - tp)), maxval(abs(bv(:, n) - tp)))
+        end do
+        e_off = e_off/scale
+        call run_pbv(T, S, .true.)
+        e_on = 0.0_WP
+        do n = 1, m%nod2D
+            e_on = max(e_on, maxval(abs(bvr(:, n) - sp_)), maxval(abs(bv(:, n) - sp_)))
+        end do
+        e_on = e_on/scale
+        if (mype == 0) write(*,'(a,a,a,2es10.2,a,es10.2,a,l1)') 'test_eos_linear: E6 ', betatag(beta), &
+            ' rel err N2 splines off/on', e_off, e_on, '  margin spline vs two-point', margin, &
+            '  limiter inactive ', limiter_ok
+    end subroutine e6_curved
+
+    !===========================================================================
+    subroutine e7_smoothing(splines, e_raw, margin, in_range, jm)
+        ! dT/dz varies from column to column: raw N^2 = g*alpha*dT/dz per column; the smoother
+        ! mixes neighbouring columns
+        logical,           intent(in)  :: splines
+        real(kind=WP),     intent(out) :: e_raw, margin
+        logical,           intent(out) :: in_range
+        logical, optional, intent(in)  :: jm
+        real(kind=WP), allocatable :: T(:,:), S(:,:), n2(:)
+        real(kind=WP) :: lo, hi, scale
+        integer :: n, nz
+        call set_eos(0.0_WP, jm)
+        allocate(T(NL-1, m%nod2D), S(NL-1, m%nod2D), n2(m%nod2D))
+        do n = 1, m%nod2D
+            n2(n) = TZ*(1.0_WP + 0.5_WP*sin(1.7_WP*real(n, WP) + 0.3_WP))   ! dT/dz in [0.5, 1.5]*TZ
+            do nz = 1, NL-1
+                T(nz, n) = T0 + n2(n)*real(m%Z(nz), WP)
+                S(nz, n) = S0
+            end do
+            n2(n) = g*A_T*n2(n)
+        end do
+        call run_pbv(T, S, splines)
+        scale = maxval(abs(n2))
+        e_raw = 0.0_WP; margin = 0.0_WP
+        do n = 1, m%nod2D
+            e_raw  = max(e_raw, maxval(abs(bvr(:, n) - n2(n))))
+            margin = max(margin, maxval(abs(bv(:, n) - bvr(:, n))))
+        end do
+        e_raw = e_raw/scale; margin = margin/scale
+        lo = minval(n2); hi = maxval(n2)
+        in_range = all(bv >= lo - TOL*scale) .and. all(bv <= hi + TOL*scale)
+        if (mype == 0) write(*,'(a,a,a,es10.2,a,es10.2,a,l1)') 'test_eos_linear: E7 splines ', onoff(splines), &
+            ' rel err bvfreq_raw', e_raw, '  margin smoothed vs raw', margin, '  smoothed in raw range ', in_range
+    end subroutine e7_smoothing
 
 end program test_eos_linear
