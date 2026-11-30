@@ -13,7 +13,8 @@ program test_ssh_stiff
     !   S5 triangle-only meshes: CSR and values equal the previous assembly (edge-only
     !      sparsity with 12 slots, 3-slot gradient) to roundoff
     !   S6 update_stiff_mat_ale with dhe = -H/2 adds exactly K/2
-    !   S7 the CG (solve_ssh_ale) converges to x for b = A x, x smooth
+    !   S7 the CG (solve_ssh_ale) converges to x for b = A x, x smooth; b = 0 from x0 = 0 returns
+    !      x = 0 after 0 iterations (an exactly zero residual once gave 0/0)
     !   S8 checkerboard: f = (+1,-1,+1,-1) on the vertices of every quad is in the null
     !      space of K -- on the parallelogram patch (the documented property) and, when
     !      the mesh is all-quad and 2-colourable along its edges, on the mesh read (np 1;
@@ -387,6 +388,14 @@ contains
             ' max rel error:', err
         call check(n_iter < dyn%solverinfo%maxiter, tag//': S7 CG converges', p%mype)
         call check(err < 1.0e-8_WP, tag//': S7 CG solution', p%mype)
+        ! S7 zero rhs: b = 0 from x0 = 0 (a rest state) returns x = 0 after 0 iterations, no 0/0 trap
+        dyn%ssh_rhs = 0.0_WP; dyn%d_eta = 0.0_WP
+        call solve_ssh_ale(dyn, m, n_iter, p)
+        err = maxval(abs(dyn%d_eta(1:nNodL)))
+        call max_all(err, p)
+        if (p%mype == 0) write(*,'(a,a,i0,a,es10.2)') tag, ': S7 zero rhs: CG iterations=', n_iter, &
+            ' max|x|:', err
+        call check(n_iter == 0 .and. err == 0.0_WP, tag//': S7 zero rhs gives x = 0 after 0 iterations', p%mype)
     end subroutine
 
     subroutine stiffness_apply(m, f, nNodO, kf, kmax)
