@@ -186,7 +186,9 @@ everywhere, and `check_channel_mesh.py --dist` passes on all seven partitions. N
 | partition | nodes per part |
 |---|---|
 | `uni_1deg/dist_16` | 50 |
+| `uni_1deg/dist_2` | 400 (job 29393438, plan `f3p_plan2.txt`) |
 | `uni_1deg/dist_128` | 6-7 (a wiring test only: almost every node is a halo node) |
+| `uni_q4/dist_16` | 769-771 (job 29393438) |
 | `uni_q4/dist_128` | 96-97 |
 | `uni_q12/dist_128` | 855-862 |
 | `ch40_merid_off/dist_128` | 559-563 |
