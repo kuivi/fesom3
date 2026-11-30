@@ -18,6 +18,21 @@ module mod_param_phys
     ! --- equation of state / general ---
     integer       :: state_equation = 1            ! oce_modules.F90:21 (1=full EOS, 0=linear)
 
+    ! --- linear equation of state (FESOM_F; the channel dwarf) ---
+    ! eos_linear = .true. replaces the Jackett-McDougall EOS in every place oce_pressure_bv uses
+    ! it (density_m_rho0 and the local rho of the hydrostatic integral, N^2 two-point and
+    ! spline, KPP dbsfc, sw_alpha_beta / sw_alpha_beta_point):
+    !     rho - density_0 = density_0*(-eos_alpha*(T - eos_tref) + eos_beta*(S - eos_sref))
+    ! S is absolute salinity (+ S_ref_anomaly); no pressure dependence, so state_equation is
+    ! not used on this path. Off by default (every existing result byte-identical). Set by a
+    ! driver in code (the channel driver from its own FESOM3_EOS* variables); the production
+    ! drivers do not set it. Pair it with density_ref = density_0.
+    logical       :: eos_linear = .false.
+    real(kind=WP) :: eos_alpha  = 2.5e-4_WP        ! thermal expansion [1/K]
+    real(kind=WP) :: eos_beta   = 0.0_WP           ! haline contraction [1/psu]
+    real(kind=WP) :: eos_tref   = 0.0_WP           ! reference temperature [degC]
+    real(kind=WP) :: eos_sref   = 35.0_WP          ! reference salinity [psu]
+
     ! --- &oce_dyn: basic dynamics ---
     real(kind=WP) :: C_d        = 0.0025_WP        ! oce_modules.F90:23 bottom drag
     real(kind=WP) :: A_ver      = 0.001_WP         ! oce_modules.F90:26 background vert. visc.
