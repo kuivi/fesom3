@@ -5,7 +5,9 @@ relaxation source since the launch) and resid = (heat - heat0) - relax_src (linf
 advective leak + roundoff). Reports the final values, resid relative to heat0 and to |relax_src|,
 and the largest |resid| over the run; a table every --every days (heat change, source, residual and
 its ratios) to see whether a linfs leak grows; the step cost from the run's TIMING block. With --tol,
-PASS if max |resid|/heat0 <= tol. For a linfs run with float64 snapshots of ssh and temp, it also
+PASS if max |resid|/heat0 <= tol. Every run must have reached its last step (time.nsteps); the
+verdict covers all inputs (exit 0 = PASS, 1 = FAIL; without --tol only completeness is judged).
+For a linfs run with float64 snapshots of ssh and temp, it also
 compares resid with the heat in the free-surface layer, int(T_top eta area), at the snapshot days.
 
     python3 v6_budget.py <run_dir> [<run_dir> ...] [--tol 1e-13]
@@ -16,7 +18,8 @@ import os
 
 import numpy as np
 
-from chan_common import read_config, read_diag, read_field, verdict
+from chan_common import DAY, field_problems, finish, read_config, read_diag, read_field, segment_start_abs, \
+    verdict
 from zarr_np import read_array
 
 ap = argparse.ArgumentParser()
@@ -36,9 +39,14 @@ def step_cost(log):
                     val[tag] = float(line.split()[-4])
     return (val['step'], val.get('tracer', np.nan), val.get('ssh', np.nan)) if 'step' in val else None
 
+ok = True
 for run in a.runs:
     cfg = read_config(run)
     d = read_diag(os.path.join(run, 'run.log'))
+    done = int(d['step'][-1]) == int(cfg['time.nsteps'])
+    ok &= done
+    if not done:
+        print(f'  FAIL: {run} stopped at step {int(d["step"][-1])} of {cfg["time.nsteps"]}')
     heat0 = d['heat'][0] - d['resid'][0] - d['relax_src'][0]
     r = d['resid']
     k = int(np.nanargmax(np.abs(r)))
@@ -69,16 +77,23 @@ for run in a.runs:
         # linfs: the layer between z = 0 and eta is not part of the model volume; its heat content
         # int(T_top eta area) is what the budget misses (resid = -that, if the residual is this term)
         T, t, _, _ = read_field(snap, 'temp')
-        eta, _, _, _ = read_field(snap, 'ssh')
+        eta, te, _, _ = read_field(snap, 'ssh')
+        prob = field_problems(cfg, snap, 'snap', 'temp', T, t) + field_problems(cfg, snap, 'snap', 'ssh', eta, te)
+        for p in prob:
+            print(f'  FAIL: {p}')
+        ok &= not prob
         area = read_array(os.path.join(run, 'fesom.mesh.diag.zarr'), 'nod_area')
         area = area[0] if area.ndim == 2 else area
         print(f'  {"day":>6s} {"int(T_top eta A)":>17s} {"resid":>13s} {"-resid/int":>10s}')
         for i in range(len(t)):
-            day = t[i] / 86400.0
+            day = (t[i] - segment_start_abs(cfg)) / DAY
             j = int(np.argmin(np.abs(d['day'] - day)))
             if abs(d['day'][j] - day) > 1e-9:
                 continue
             I = float(np.sum(T[i, 0] * eta[i] * area))
             print(f'  {day:6.2f} {I:17.5e} {r[j]:13.5e} {-r[j] / I:10.4f}')
     if a.tol is not None:
-        print(f'V6 {verdict(abs(r[k]) / heat0 <= a.tol)} (max |resid|/heat0 <= {a.tol:g})')
+        good = abs(r[k]) / heat0 <= a.tol
+        ok &= good
+        print(f'  {verdict(good)} (max |resid|/heat0 <= {a.tol:g})')
+finish(ok, 'V6')

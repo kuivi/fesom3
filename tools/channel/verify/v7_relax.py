@@ -11,14 +11,16 @@ largest relative deviation from the discrete law (roundoff expected), from the c
 against r, and the largest change of the anomaly at unrelaxed nodes (r = 0; expected 0 to roundoff,
 about n eps T after n steps; tolerance 1e-10 K).
 
-    python3 v7_relax.py <run_dir>
+The temp snapshots must be complete (field_problems) first.
+
+    python3 v7_relax.py <run_dir>      (exit 0 = PASS, 1 = FAIL)
 """
 import argparse
 import os
 
 import numpy as np
 
-from chan_common import read_config, read_field, verdict
+from chan_common import field_problems, finish, read_config, read_field, segment_start_abs
 
 ap = argparse.ArgumentParser()
 ap.add_argument('run')
@@ -35,11 +37,16 @@ for k in ('eos.alpha', 'ic.T0y', 'ic.T0z', 'ic.pert_amp'):
 assert A0 != 0.0 and cfg['relax.on'] == 'true'
 
 T, time, lon, lat = read_field(os.path.join(a.run, 'out_snap'), 'temp')   # (t, nz1, nod2)
+prob = field_problems(cfg, os.path.join(a.run, 'out_snap'), 'snap', 'temp', T, time)
+for p in prob:
+    print(f'  FAIL: {p}')
+if prob:
+    finish(False, 'V7')
 if np.nanmax(np.abs(lat)) < 3.2:
     lat = np.degrees(lat)
 d = np.minimum(lat - lat_s, lat_n - lat)
 r = np.clip(1.0 - d / wdeg, 0.0, 1.0) / tau                  # (nod2)
-nstep = np.rint(time / dt)                                    # steps since the start (clock day 1)
+nstep = np.rint((time - segment_start_abs(cfg)) / dt)          # steps since the launch start
 A = T - T0                                                    # anomaly (t, nz1, nod2)
 # depth uniformity (vertical diffusion of a uniform column must not create structure)
 spread = np.nanmax(np.nanmax(A, axis=1) - np.nanmin(A, axis=1))
@@ -65,5 +72,6 @@ print(f'  unrelaxed nodes: max |A - A0| = {interior:.3e} K;  max depth spread of
 # diffusion, FCT with zero velocity) changes T by about one ulp of T per step, i.e. ~ n eps T
 # (1440 steps x 2.2e-16 x 21 K = 7e-12 K); the tolerance is 1e-10 K (first set at 1e-12 K, below that floor)
 ok = err_d <= 1e-9 and err_c <= 2.0 * bound and interior <= 1e-10 and spread <= 1e-10
-print(f'V7 {verdict(ok)} (discrete <= 1e-9, continuous <= 2x estimate, unrelaxed and depth spread <= 1e-10 K; '
-      f'roundoff floor n eps T = {nstep[-1] * 2.2e-16 * (T0 + A0):.1e} K)')
+print(f'  criteria: discrete <= 1e-9, continuous <= 2x estimate, unrelaxed and depth spread <= 1e-10 K '
+      f'(roundoff floor n eps T = {nstep[-1] * 2.2e-16 * (T0 + A0):.1e} K)')
+finish(ok, 'V7')

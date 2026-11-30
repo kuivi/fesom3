@@ -364,5 +364,5 @@ allocation and options (`opt_visc = 7`) → initial state → physics blocks →
 
 ## 10. Doc drift found
 
-34 places where the human docs or code comments disagree with the code, plus five code problems found
-while writing this guide, are listed in [docs/agents/doc-drift.md](docs/agents/doc-drift.md).
+34 places where the human docs or code comments disagree with the code, plus six code problems
+are listed in [docs/agents/doc-drift.md](docs/agents/doc-drift.md).

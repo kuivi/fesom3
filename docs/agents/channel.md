@@ -19,7 +19,12 @@ change any library module. Everything below is in the first comment block of the
 
 ## 1. What a run does
 
-1. **Mesh.** `read_mesh(..., 0, 0, 0, FESOM3_CYCLIC_DEG, force_rotation=.false.)`: no rotation, the
+1. **Mesh.** First, before the mesh is read, every `<mesh>/ini_*/namelist.config` (written by
+   `tools/channel/partition.sh` for `fesom_ini`; the partition was computed with its `cyclic_length`)
+   must hold `cyclic_length` equal to `FESOM3_CYCLIC_DEG` to 1e-9 deg, and at least one must exist; the
+   run stops otherwise (`check_cyclic_namelists`). The geometric checks below cannot catch a period that
+   is a little off: 38.6 deg on a 38.5-deg mesh passes them. Then
+   `read_mesh(..., 0, 0, 0, FESOM3_CYCLIC_DEG, force_rotation=.false.)`: no rotation, the
    cyclic length from the environment (default 40 deg). Then it checks the mesh and stops with a
    message on: wall-flagged nodes (`nod2d.out` flag 1) whose median latitude per wall is more than
    1e-6 deg from `FESOM3_CHANNEL_LAT_S/_N`, or any of them more than 0.1 deg away; a boundary edge
@@ -57,7 +62,13 @@ change any library module. Everything below is in the first comment block of the
    a step is written after its relaxation, at the cadence `FESOM3_RESTART_LENGTH/_UNIT` (default 1 y)
    and at the last step. A resumed launch keeps the loaded tracer histories and uses the production
    guard (`lfirst` only on a cold start), and the SE/RK3/zstar resume branches of the production
-   driver.
+   driver. **A resume checks the clock against the checkpoint** (`check_clock_vs_checkpoint`): the
+   `.clock` and the checkpoint named by `restart.latest` are written one after the other, so a launch
+   killed between them leaves a new checkpoint with the old clock. The time in the checkpoint's
+   `checkpoint.json` (and its folder name `fesom.YYYY.DDD.SSSSS`) must equal the clock in year, day and
+   seconds (86400 s of day d = 0 s of day d+1, as `clock_init` normalises), else the run stops and names
+   both. A selected checkpoint with a cold-start clock, or a resume clock without a checkpoint, stops too.
+   **The output means and the checkpoints must line up** (`check_means_periods`, see "Segments" below).
 8. **Resumed launches write new folders**: field output keeps no restart state, so a launch that
    starts from a checkpoint at clock `YYYY.DDD.SSSSS` writes into `out_means_r<YYYY.DDD.SSSSS>/`,
    `out_snap_r<...>/` and `run_config_r<...>.txt`. Each output folder holds a `segment.txt`; the
@@ -124,6 +135,29 @@ linear/jm stop the run.
 
 ## 3. Running
 
+### Segments (checkpoints and the output means)
+
+The output means keep no restart state: a launch starts with empty accumulators, and a period that is
+still open when a launch ends is never written. So a run made of several launches is exact only if every
+launch starts and ends on a means-period boundary. The driver enforces this at setup, before any output
+folder is claimed:
+
+- **Periodic checkpoints** (`FESOM3_RESTART_LENGTH` x `_UNIT`) must each end a period of every field
+  with `op = mean` (built-in: yearly moments). The driver replays the launch's clock and stops if one
+  does not. Make the restart period a whole multiple of every means period (yearly means: restart every
+  1, 2, ... years; daily means: any whole number of days or years). Snapshots (`snap`) are free.
+- **A resumed launch** must start at the start of a period of every mean field, else it stops.
+- **The end-of-run checkpoint** may fall inside a period (a 30-day test with yearly means): the driver
+  writes it, prints a WARNING at setup, and a launch that resumes from it stops. To continue a run, end
+  each launch on a period boundary (`FESOM3_RUN_LENGTH` in whole means periods, or `FESOM3_NSTEPS` that
+  ends on one).
+- A cold start that is not at a period start only warns: its first mean covers a partial period.
+
+With the template (yearly moments, 1 y checkpoints, 5 y run length) every launch already ends on a year
+boundary.
+
+### Commands
+
 ```bash
 # one run on a compute node (128 ranks; the mesh needs dist_128/)
 sbatch tools/channel/run_channel.sbatch q4_m1 /work/ab0995/a270126/projects/fesom3/meshes/uni_q4 1
@@ -143,19 +177,29 @@ The run folder is `/work/ab0995/a270126/projects/fesom3/runs/<experiment>/` (run
 | `v4_zonal.py <run>` | zonal symmetry of every snapshot field; moment path (chk fields, no negative variances) |
 | `v6_budget.py <run>...` | heat change = relaxation source + residual, a table every `--every` days (default 5), the step cost from the run's TIMING block; for a linfs run with float64 snapshots, the residual against the heat of the free-surface layer `int(T_top eta area)` |
 | `v7_relax.py <run>` | decay of an IC offset at the walls against the discrete and continuous laws; unrelaxed nodes unchanged to 1e-10 K (the roundoff floor after n steps is about n eps T) |
-| `v8_mpi.py <np1> <np2> <np16>` | agreement across rank counts; halo equality |
-| `v9_restart.py <straight> <split>` | bitwise checkpoint and snapshot equality after a resume |
+| `v8_mpi.py <np1> <np2> <np16>` | agreement across rank counts (distinct folders and rank counts; run_configs equal except `run.npes`; a field that is exactly 0 in the first run must be exactly 0 in the others); halo equality |
+| `v9_restart.py <straight> <split>` | bitwise checkpoint equality, and bitwise snapshot and means equality over all launches of the split run, which must contain a resumed launch; run_configs equal except the segment keys (V9b: means on, split at a year boundary) |
 | `v5_instab.py <run>` | the 1/12-deg run: completes, jet > 1 m/s and eddies (eddy RMS of ssh > 0.05 m) within half a year, from run.log and the 5-day snapshots |
 
 The checks that read output need float64 snapshots and means: `namelist.io.snap8_1d`,
 `namelist.io.means8_1d` in the same folder.
+
+Common rules of the scripts (`chan_common.py`): store times are decoded into one absolute noleap
+timeline (each store counts seconds from 1 January of its own year) and must increase strictly; every
+field read is checked for completeness before use (`field_problems`: the record count and times the
+launch's clock gives for the field's output frequency, finite values at every wet point, the fill value
+at dry points; the wet mask comes from the mesh files `nlvls.out` and `elem2d.out`, not from the data);
+every script exits 0 on PASS and 1 on FAIL (2 on bad arguments). `run_config` records the resolved
+output lists (`out.list_means`, `out.list_snap`) that the scripts read.
 
 ## 5. Traps
 
 - **One output object per folder and per kind.** A name may appear once per object; the moments and
   the snapshots are separate objects.
 - **Means are written at the end of a period only.** A run that stops mid-year writes no yearly
-  mean for that year; a resumed launch starts its means from zero in a new folder.
+  mean for that year; a resumed launch starts its means from zero in a new folder. The driver
+  therefore refuses checkpoint cadences and resumes that would cut a means period (section 3,
+  "Segments").
 - **Precision 8 for moments.** float32 accumulation destroys `<x2> - <x>2` on a 20 C background
   (the `chk_a` field shows it: its variance 5e-7 is below float32 resolution at 400).
 - **Relax all local nodes, never exchange afterwards.** The pointwise update keeps halo copies equal

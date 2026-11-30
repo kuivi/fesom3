@@ -11,14 +11,19 @@ must give mean c and variance <chk_c2> - <chk_c>^2 = 0; chk_a = c + 1e-3 sin(2 p
 mean c and variance 5e-7 over whole days (to 1e-13 of <chk_a2>: float64 roundoff); no negative variance <x2> - <x>^2 beyond roundoff
 (1e-12 relative to <x2>) for ssh, temp, w, zeta, u, v.
 
-    python3 v4_zonal.py <run_dir> [--tol 1e-9]     (PASS: every relative zonal deviation <= tol)
+Every field read is first checked for completeness (field_problems: the expected number of records
+at the expected times, finite values at every wet point of the mesh files, the fill value at dry
+points); an incomplete field is a FAIL and is not used for the checks.
+
+    python3 v4_zonal.py <run_dir> [--tol 1e-9]     (exit 0 = PASS: complete fields and every relative
+                                                    zonal deviation <= tol; 1 = FAIL)
 """
 import argparse
 import os
 
 import numpy as np
 
-from chan_common import lat_rows, read_config, read_field, verdict, zonal_deviation
+from chan_common import field_problems, finish, lat_rows, read_config, read_field, verdict, zonal_deviation
 
 ap = argparse.ArgumentParser()
 ap.add_argument('run')
@@ -30,9 +35,27 @@ means = os.path.join(a.run, 'out_means')
 print(f'V4 {a.run}: mesh {cfg["mesh.path"]}, momadv {cfg["phys.momadv_opt"]}, pert_amp {cfg["ic.pert_amp"]}, '
       f'np {cfg["run.npes"]}, nsteps {cfg["time.nsteps"]}')
 ok = True
+
+
+def get(kind, folder, name):
+    """read one field and check that it is complete; None (and FAIL) if not"""
+    global ok
+    x, t, lon, lat = read_field(folder, name)
+    prob = field_problems(cfg, folder, kind, name, x, t)
+    for p in prob:
+        print(f'    FAIL: {kind} {p}')
+    if prob:
+        ok = False
+        return None
+    return x, t, lon, lat
+
+
 print('  part 1: zonal deviation (max over records)')
 for name in ('ssh', 'temp', 'u', 'v', 'w', 'zeta'):
-    x, t, lon, lat = read_field(snap, name)
+    r = get('snap', snap, name)
+    if r is None:
+        continue
+    x, t, lon, lat = r
     rows, inv = lat_rows(lat)
     dev = mag = 0.0
     for i in range(x.shape[0]):
@@ -45,10 +68,11 @@ for name in ('ssh', 'temp', 'u', 'v', 'w', 'zeta'):
           f'max|zonal mean| = {mag:.3e}  ratio = {rel:.3e}  {verdict(good)}')
 print('  part 2: moment path')
 c = float(cfg['ic.T0'])
-mc, _, _, _ = read_field(means, 'chk_c')
-mc2, _, _, _ = read_field(means, 'chk_c2')
-ma, ta, _, _ = read_field(means, 'chk_a')
-ma2, _, _, _ = read_field(means, 'chk_a2')
+chk = [get('means', means, n) for n in ('chk_c', 'chk_c2', 'chk_a', 'chk_a2')]
+if any(r is None for r in chk):
+    finish(False, 'V4')
+mc, mc2, ma, ma2 = (r[0] for r in chk)
+ta = chk[2][1]
 e1 = np.max(np.abs(mc - c)); v1 = np.max(np.abs(mc2 - mc ** 2))
 e2 = np.max(np.abs(ma - c))
 var_a = ma2 - ma ** 2
@@ -60,8 +84,10 @@ print(f'    chk_c: max|mean - c| = {e1:.3e}  max|var| = {v1:.3e};  chk_a: max|me
       f'max|var - 5e-7|/<a2> = {e3:.2e} '
       f'({len(ta)} daily means)  {verdict(good)}')
 for name in ('ssh', 'temp', 'w', 'zeta', 'u', 'v'):
-    m, _, _, _ = read_field(means, name)
-    m2, _, _, _ = read_field(means, name + '2')
+    r1, r2 = get('means', means, name), get('means', means, name + '2')
+    if r1 is None or r2 is None:
+        continue
+    m, m2 = r1[0], r2[0]
     var = m2 - m ** 2
     scale = np.nanmax(np.abs(m2))
     nneg = int(np.sum(var < -1e-12 * np.abs(m2)))
@@ -69,4 +95,4 @@ for name in ('ssh', 'temp', 'w', 'zeta', 'u', 'v'):
     ok &= good
     print(f'    {name:5s}: min var = {np.nanmin(var):.3e} (max <x2> = {scale:.3e}), '
           f'{nneg} values below -1e-12 <x2>  {verdict(good)}')
-print(f'V4 {verdict(ok)}')
+finish(ok, 'V4')

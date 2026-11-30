@@ -6,8 +6,10 @@ program fesom_channel
     ! clock, flush-to-zero, field output and restart wiring of fesom_lifecycle_native_mr.
     !
     ! What the driver does, in order:
-    !   1. Mesh read WITHOUT rotation (Euler angles 0, force_rotation off) and with the cyclic
-    !      length FESOM3_CYCLIC_DEG (default 40). Checks the mesh against the canonical walls
+    !   1. FESOM3_CYCLIC_DEG must equal the cyclic_length of every <mesh>/ini_*/namelist.config (the
+    !      partitions were made with it; at least one must exist). Mesh read WITHOUT rotation (Euler
+    !      angles 0, force_rotation off) and with the cyclic length FESOM3_CYCLIC_DEG (default 40).
+    !      Checks the mesh against the canonical walls
     !      (FESOM3_CHANNEL_LAT_S/_N): the median latitude of the wall-flagged nodes (nod2d.out
     !      flag 1) of each wall within 1e-6 deg of the parameter, every flagged node within 0.1 deg;
     !      boundary edges only between flagged nodes; node longitudes in [0, L); no element wider
@@ -32,11 +34,16 @@ program fesom_channel
     !      precision 8) in <run>/out_means, snapshots (default every 5 days, precision 4) in
     !      <run>/out_snap. Squares and products are formed here every step. A resumed launch writes
     !      into new directories <dir>_r<YYYY>.<DDD>.<SSSSS> (field output keeps no restart state).
+    !      So the means and the checkpoints must line up: every periodic checkpoint must end a period
+    !      of every mean field and a resumed launch must start at one, else the run stops at setup
+    !      (check_means_periods); an end-of-run checkpoint inside a period only warns.
     !   7. Restart as the production driver (FESOM3_RESTART + FESOM3_RESTART_IN; the channel
     !      driver defaults FESOM3_RESTART_IN to FESOM3_RESTART and creates the directory): the
     !      full production store set (restart_register_state) with a zero sea-ice state; the
     !      checkpoint is written after the relaxation; a resumed launch keeps the loaded tracer
     !      histories and uses the production resumed-step guard (lfirst only on a cold start).
+    !      A resume stops unless the .clock equals the selected checkpoint's own time stamp
+    !      (check_clock_vs_checkpoint: the two files are written one after the other).
     !   8. <run>/run_config.txt (key = value; a resumed launch writes run_config_r<tag>.txt): every
     !      effective value, mesh path, zbar, walls, dt, git commit (FESOM3_GIT), rank count.
     !      Key prefixes: run./out./mesh. may differ between the runs of a comparison; grid., time.,
@@ -138,7 +145,9 @@ program fesom_channel
                                   means_define_node3d, means_define_elem3d, means_accumulate, &
                                   means_has, means_output, means_finalize
     use mod_io_restart,     only: t_restart, restart_init, restart_register_state, restart_write, &
-                                  restart_read, restart_finalize, restart_resolve_latest, restart_time_scheme
+                                  restart_read, restart_finalize, restart_resolve_latest, restart_time_scheme, &
+                                  read_checkpoint_json
+    use mod_io_posix,       only: posix_listdir
     implicit none
 
     character(len=*), parameter :: ME = 'fesom_channel'
@@ -175,6 +184,7 @@ program fesom_channel
 
     ! ---- measured mesh facts ----
     real(kind=WP) :: wall_med(2), wall_dev(2), depth_minmax(2)
+    character(len=1024) :: cyc_source = ''              ! the ini_*/namelist.config files that agreed
     integer       :: n_wall(2)
 
     ! ---- analytic fields ----
@@ -195,6 +205,9 @@ program fesom_channel
     type(t_io_means)    :: oio_m, oio_s
     type(t_means_clock) :: oclk
     logical             :: do_means, do_snap, need_zeta
+    type(t_io_config)   :: cfg_m, cfg_s                    ! the two output lists (namelist or built-in)
+    type(t_io_entry)    :: list_m(MEANS_MAXF), list_s(MEANS_MAXF)
+    integer             :: nlist_m = 0, nlist_s = 0
     character(len=32)   :: seg_tag
     real(kind=WP), allocatable :: wk_n2(:), wk_n3(:,:), wk_l3(:,:), wk_e3(:,:)
 
@@ -211,6 +224,7 @@ program fesom_channel
     !===========================================================================
     ! 1. environment
     call read_environment()
+    call check_cyclic_namelists()
 
     !===========================================================================
     ! 2. mesh: no rotation, cyclic length L, geometry, the channel checks
@@ -561,6 +575,21 @@ contains
         if (cond) then; s = trim(a); else; s = trim(b); end if
     end function pick
 
+    function list_str(list, nlist) result(s)
+        ! an output list as "id freq unit op precision" entries separated by "; " (run_config; the
+        ! verification scripts read it)
+        type(t_io_entry), intent(in) :: list(:)
+        integer,          intent(in) :: nlist
+        character(len=:), allocatable :: s
+        integer :: i
+        s = ''
+        do i = 1, nlist
+            if (i > 1) s = s//'; '
+            s = s//trim(list(i)%id)//' '//istr(list(i)%freq)//' '//list(i)%unit//' '//trim(list(i)%op)// &
+                ' '//istr(list(i)%precision)
+        end do
+    end function list_str
+
     function strip_slash(p) result(s)
         character(len=*), intent(in) :: p
         character(len=:), allocatable :: s
@@ -824,6 +853,94 @@ contains
             rstr(bc(3))//' deg: FESOM3_CYCLIC_DEG larger than the mesh period')
     end subroutine check_channel_mesh
 
+    !===========================================================================
+    ! the cyclic length the partitions were made with
+    !===========================================================================
+    subroutine check_cyclic_namelists()
+        ! Every <mesh>/ini_*/namelist.config (written by tools/channel/partition.sh for fesom_ini) holds
+        ! the cyclic_length the partition was computed with. All of them must equal FESOM3_CYCLIC_DEG to
+        ! 1e-9 deg, and at least one must exist: the geometric checks in check_channel_mesh cannot tell
+        ! a period a little off (38.6 on a 38.5-deg mesh passes them).
+        character(len=256) :: names(512)
+        character(len=4096) :: f, msg
+        integer :: nn, i, nfile, stat
+        real(kind=WP) :: cl
+        logical :: ok, ex
+        stat = 0; msg = ''; nfile = 0
+        if (partit%mype == 0) then
+            call posix_listdir(trim(mesh_dir), names, nn, ok)
+            if (.not. ok) then
+                stat = 1; msg = 'cannot list the mesh folder '//trim(mesh_dir)
+            else
+                do i = 1, nn
+                    if (len_trim(names(i)) < 5) cycle
+                    if (names(i)(1:4) /= 'ini_') cycle
+                    f = trim(mesh_dir)//'/'//trim(names(i))//'/namelist.config'
+                    inquire(file=trim(f), exist=ex)
+                    if (.not. ex) cycle
+                    call read_cyclic_length(trim(f), cl, ok)
+                    if (.not. ok) then
+                        stat = 1; msg = trim(f)//' has no readable cyclic_length'
+                        exit
+                    end if
+                    if (abs(cl - cyclic_deg) > 1.0e-9_WP) then
+                        stat = 1
+                        msg = trim(f)//': cyclic_length = '//rstr(cl)//' (the partition was made with it), '// &
+                              'FESOM3_CYCLIC_DEG = '//rstr(cyclic_deg)//': they must agree to 1e-9 deg'
+                        exit
+                    end if
+                    nfile = nfile + 1
+                    if (len_trim(cyc_source) + len_trim(names(i)) + 2 < len(cyc_source)) &
+                        cyc_source = trim(cyc_source)//' '//trim(names(i))
+                end do
+                if (stat == 0 .and. nfile == 0) then
+                    stat = 1
+                    msg = 'no '//trim(mesh_dir)//'/ini_*/namelist.config: the cyclic length of the mesh is '// &
+                          'unknown (partition the mesh with tools/channel/partition.sh)'
+                end if
+            end if
+        end if
+        call MPI_Bcast(stat, 1, MPI_INTEGER, 0, partit%MPI_COMM_FESOM, ierr)
+        if (stat /= 0) call die(trim(msg))
+        if (partit%mype == 0) then
+            cyc_source = istr(nfile)//' file(s):'//trim(cyc_source)
+            write(*,'(a)') ME//': cyclic length '//rstr(cyclic_deg)//' deg agrees with ini_*/namelist.config, '// &
+                trim(cyc_source)
+        end if
+    end subroutine check_cyclic_namelists
+
+    subroutine read_cyclic_length(path, cl, ok)
+        ! the value of "cyclic_length = <x>" in a namelist file (first occurrence; case-insensitive)
+        character(len=*), intent(in)  :: path
+        real(kind=WP),    intent(out) :: cl
+        logical,          intent(out) :: ok
+        character(len=1024) :: line, low
+        integer :: u, ios, k, j
+        ok = .false.; cl = 0.0_WP
+        open(newunit=u, file=path, status='old', action='read', iostat=ios)
+        if (ios /= 0) return
+        do
+            read(u, '(a)', iostat=ios) line
+            if (ios /= 0) exit
+            low = adjustl(line)
+            do j = 1, len_trim(low)
+                if (low(j:j) >= 'A' .and. low(j:j) <= 'Z') low(j:j) = achar(iachar(low(j:j)) + 32)
+            end do
+            if (index(low, 'cyclic_length') /= 1) cycle
+            k = index(low, '=')
+            if (k == 0) cycle
+            low = low(k+1:)
+            k = index(low, ',')
+            if (k > 0) low = low(1:k-1)
+            k = index(low, '!')
+            if (k > 0) low = low(1:k-1)
+            read(low, *, iostat=ios) cl
+            ok = (ios == 0)
+            exit
+        end do
+        close(u)
+    end subroutine read_cyclic_length
+
     real(kind=WP) function median(a)
         ! median of a (sorted in place, Shell sort)
         real(kind=WP), intent(inout) :: a(:)
@@ -992,6 +1109,7 @@ contains
         if (restart_mode .and. partit%mype == 0) write(*,'(a)') &
             ME//': RESTART MODE, checkpoint found under '//trim(RestartInPath)
         call clock_init(partit)
+        if (restart_mode .or. r_restart) call check_clock_vs_checkpoint()
         nsteps = clock_nsteps(partit)
         call env_int('FESOM3_NSTEPS', nsteps)
         if (nsteps < 1) call die('the run has no steps (FESOM3_NSTEPS / FESOM3_RUN_LENGTH)')
@@ -999,30 +1117,206 @@ contains
         write(seg_tag, '(i4.4,a,i3.3,a,i5.5)') yearnew, '.', daynew, '.', int(timenew)
     end subroutine setup_clock
 
+    subroutine check_clock_vs_checkpoint()
+        ! A resume reads the clock (<restart_in>/<runid>.clock) and the state (the checkpoint named by
+        ! restart.latest) from two files written one after the other. A launch stopped between
+        ! restart_write and clock_finish leaves a new checkpoint with the previous clock
+        ! (restart_read compares only the seconds of the day). The checkpoint's own time
+        ! (checkpoint.json, and its folder name fesom.YYYY.DDD.SSSSS) must equal the clock in year, day
+        ! and seconds, after the same normalisation clock_init applies (86400 s -> 0 s of the next day).
+        integer :: jy, jd, fy, fd, fs, stat, k
+        real(kind=real64) :: jt
+        logical :: have
+        character(len=1024) :: msg, base
+        character(len=96) :: cstr, jstr
+        stat = 0; msg = ''
+        if (partit%mype == 0) then
+            write(cstr, '(a,i0,a,i0,a,f0.3)') 'year ', yearnew, ' day ', daynew, ' time ', timenew
+            if (restart_mode .and. .not. r_restart) then
+                stat = 1
+                msg = 'checkpoint '//rl_folder//' is selected (restart.latest) but '//trim(RestartInPath)// &
+                      trim(runid)//'.clock is a cold-start clock (both lines equal, '//trim(cstr)//')'
+            else if (r_restart .and. .not. restart_mode) then
+                stat = 1
+                msg = trim(RestartInPath)//trim(runid)//'.clock is a resume clock ('//trim(cstr)// &
+                      ') but no complete checkpoint is selected (restart.latest missing or its folder has '// &
+                      'no checkpoint.json)'
+            else
+                call read_checkpoint_json(rl_folder//'/checkpoint.json', jy, jd, jt, have)
+                if (.not. have) then
+                    stat = 1; msg = 'cannot read '//rl_folder//'/checkpoint.json'
+                else
+                    write(jstr, '(a,i0,a,i0,a,f0.3)') 'year ', jy, ' day ', jd, ' time ', jt
+                    ! the folder name must carry the same stamp
+                    k = index(rl_folder, '/', back=.true.)
+                    base = rl_folder(k+1:)
+                    if (len_trim(base) == 20 .and. base(1:6) == 'fesom.') then
+                        read(base(7:10), *, iostat=ios) fy
+                        if (ios == 0) read(base(12:14), *, iostat=ios) fd
+                        if (ios == 0) read(base(16:20), *, iostat=ios) fs
+                        if (ios /= 0 .or. fy /= jy .or. fd /= jd .or. real(fs, real64) /= jt) then
+                            stat = 1
+                            msg = 'checkpoint folder '//trim(base)//' and its checkpoint.json ('//trim(jstr)// &
+                                  ') disagree'
+                        end if
+                    end if
+                    if (stat == 0) then
+                        if (jt == 86400.0_real64) then   ! clock_init: 86400 s of day d = 0 s of day d+1
+                            jt = 0.0_real64; jd = jd + 1
+                        end if
+                        if (jy /= yearnew .or. jd /= daynew .or. jt /= real(timenew, real64)) then
+                            stat = 1
+                            msg = 'the clock '//trim(RestartInPath)//trim(runid)//'.clock ('//trim(cstr)// &
+                                  ' after normalisation) does not match the selected checkpoint '//rl_folder// &
+                                  ' (checkpoint.json: '//trim(jstr)//'): the launch that wrote them stopped '// &
+                                  'between the checkpoint and the clock; repair restart.latest or the clock by hand'
+                        end if
+                    end if
+                end if
+            end if
+        end if
+        call MPI_Bcast(stat, 1, MPI_INTEGER, 0, partit%MPI_COMM_FESOM, ierr)
+        if (stat /= 0) call die(trim(msg))
+        if (partit%mype == 0) write(*,'(a)') ME//': resume clock ('//trim(cstr)//') matches checkpoint '//rl_folder
+    end subroutine check_clock_vs_checkpoint
+
     logical function restart_due(istep)
         ! the production cadence predicate (fesom_lifecycle_native_mr); the last step is always due
         integer, intent(in) :: istep
-        integer :: fr
-        restart_due = .false.
-        fr = max(1, restart_length)
-        select case (restart_length_unit(1:1))
-        case ('y')
-            restart_due = (mod(yearnew - yearstart + 1, fr) == 0 .and. &
-                           daynew == ndpyr .and. timenew == 86400._WP)
-        case ('m')
-            restart_due = (mod(month, fr) == 0 .and. &
-                           day_in_month == num_day_in_month(fleapyear, month) .and. timenew == 86400._WP)
-        case ('d')
-            restart_due = (mod(daynew, fr) == 0 .and. timenew == 86400._WP)
-        case ('h')
-            restart_due = (mod(timenew, 3600._WP*real(fr, WP)) == 0._WP)
-        case ('s')
-            restart_due = (mod(istep, fr) == 0)
-        case default
-            restart_due = .false.
-        end select
+        restart_due = cal_event(restart_length_unit(1:1), restart_length, istep, yearnew, yearstart, &
+                                daynew, real(timenew, real64), month, day_in_month, &
+                                num_day_in_month(fleapyear, month))
         if (istep == nsteps) restart_due = .true.
     end function restart_due
+
+    logical function cal_event(unit, freq, istep, y, ystart, d, t, mon, dim, ndim)
+        ! FESOM2's event predicate (gen_events.F90; mod_io_means event_due, restart_due): is a cadence
+        ! (unit, freq) due at the end of the step that leaves the clock at year y, day d, time t
+        ! (t in (0, 86400]), month mon, day of month dim (ndim days in that month)? istep counts the
+        ! steps of the launch ('s').
+        character(len=1),  intent(in) :: unit
+        integer,           intent(in) :: freq, istep, y, ystart, d, mon, dim, ndim
+        real(kind=real64), intent(in) :: t
+        integer :: fr
+        fr = max(1, freq)
+        select case (unit)
+        case ('y')
+            cal_event = (mod(y - ystart + 1, fr) == 0 .and. d == ndpyr .and. t == 86400.0_real64)
+        case ('m')
+            cal_event = (mod(mon, fr) == 0 .and. dim == ndim .and. t == 86400.0_real64)
+        case ('d')
+            cal_event = (mod(d, fr) == 0 .and. t == 86400.0_real64)
+        case ('h')
+            cal_event = (mod(t, 3600.0_real64*real(fr, real64)) == 0.0_real64)
+        case ('s')
+            cal_event = (mod(istep, fr) == 0)
+        case default
+            cal_event = .false.
+        end select
+    end function cal_event
+
+    subroutine month_of(d, mon, dim, ndim)
+        ! month, day of month and the month's length of day-of-year d (the clock's lookup)
+        integer, intent(in)  :: d
+        integer, intent(out) :: mon, dim, ndim
+        integer :: i, a1, a2
+        a1 = 0; mon = 12; dim = d; ndim = num_day_in_month(fleapyear, 12)
+        do i = 1, 12
+            a2 = a1 + num_day_in_month(fleapyear, i)
+            if (d > a1 .and. d <= a2) then
+                mon = i; dim = d - a1; ndim = num_day_in_month(fleapyear, i)
+                exit
+            end if
+            a1 = a2
+        end do
+    end subroutine month_of
+
+    function clkstr(y, d, t) result(str)
+        integer,           intent(in) :: y, d
+        real(kind=real64), intent(in) :: t
+        character(len=:), allocatable :: str
+        character(len=32) :: b
+        write(b, '(i4.4,a,i3.3,a,i5.5)') y, '.', d, '.', nint(t)
+        str = trim(b)
+    end function clkstr
+
+    subroutine check_means_periods()
+        ! The output means keep no restart state: a launch starts with empty accumulators, and a
+        ! period still open at the end of a launch is never written. So
+        !  (a) a resumed launch must start at the start of a period of every mean field;
+        !  (b) every periodic checkpoint (FESOM3_RESTART_LENGTH/_UNIT) must end a period of every mean
+        !      field (restart period a whole multiple of each means period), else the run stops here;
+        !  (c) the end-of-run checkpoint may fall inside a period (a short test run with yearly means):
+        !      a warning says that a resume from it will stop at (a).
+        ! (b) and (c) replay this launch's clock (the arithmetic of mod_clock::clock) without the model.
+        ! Snapshots ('snap') hold no accumulator and are free.
+        integer :: k, i, nm, n, y, d, mon, dim, ndim, mf(2*MEANS_MAXF)
+        real(kind=real64) :: t
+        character(len=1)  :: mu(2*MEANS_MAXF)
+        character(len=64) :: mid(2*MEANS_MAXF)
+        logical :: ckpt, warned
+        nm = 0
+        do k = 1, nlist_m
+            if (trim(list_m(k)%op) /= 'mean') cycle
+            nm = nm + 1; mu(nm) = list_m(k)%unit(1:1); mf(nm) = max(1, list_m(k)%freq); mid(nm) = list_m(k)%id
+        end do
+        do k = 1, nlist_s
+            if (trim(list_s(k)%op) /= 'mean') cycle
+            nm = nm + 1; mu(nm) = list_s(k)%unit(1:1); mf(nm) = max(1, list_s(k)%freq); mid(nm) = list_s(k)%id
+        end do
+        if (nm == 0) return
+        ! ---- (a) the instant before the first step of this launch must end a period of every mean ----
+        t = real(timenew, real64); d = daynew; y = yearnew
+        if (t == 0.0_real64) then
+            t = 86400.0_real64; d = d - 1
+            if (d == 0) then
+                d = ndpyr; y = y - 1
+            end if
+        end if
+        call month_of(d, mon, dim, ndim)
+        do i = 1, nm
+            if (mu(i) == 's') cycle             ! per-step periods restart with every launch
+            if (cal_event(mu(i), mf(i), 0, y, yearstart, d, t, mon, dim, ndim)) cycle
+            if (r_restart) call die('this launch resumes at '//clkstr(yearnew, daynew, real(timenew, real64))// &
+                ', which is not the start of a '//istr(mf(i))//' '//mu(i)//' period of the mean "'//trim(mid(i))// &
+                '": its accumulator would miss the part before the checkpoint. Resume only from a checkpoint '// &
+                'on a means-period boundary (docs/agents/channel.md, "Segments")')
+            if (partit%mype == 0) write(*,'(a)') ME//': WARNING: the cold start at '// &
+                clkstr(yearnew, daynew, real(timenew, real64))//' is not the start of a '//istr(mf(i))//' '// &
+                mu(i)//' period: the first output of the mean "'//trim(mid(i))//'" covers a partial period'
+            exit
+        end do
+        ! ---- (b), (c) the checkpoints of this launch ----
+        if (.not. do_restart) return
+        t = real(timenew, real64); d = daynew; y = yearnew
+        warned = .false.
+        do n = 1, nsteps
+            t = t + real(dt, real64)
+            if (t > 86400.0_real64) then
+                d = d + 1; t = t - 86400.0_real64
+            end if
+            if (d > ndpyr) then
+                d = 1; y = y + 1
+            end if
+            call month_of(d, mon, dim, ndim)
+            ckpt = cal_event(restart_length_unit(1:1), restart_length, n, y, yearstart, d, t, mon, dim, ndim)
+            if (.not. ckpt .and. n /= nsteps) cycle
+            do i = 1, nm
+                if (cal_event(mu(i), mf(i), n, y, yearstart, d, t, mon, dim, ndim)) cycle
+                if (ckpt) call die('the checkpoint at '//clkstr(y, d, t)//' (step '//istr(n)// &
+                    '; FESOM3_RESTART_LENGTH='//istr(restart_length)//' '//trim(restart_length_unit)// &
+                    ') falls inside a '//istr(mf(i))//' '//mu(i)//' period of the mean "'//trim(mid(i))// &
+                    '": the means keep no restart state, so a resume from it would write a partial period. '// &
+                    'Make the restart period a whole multiple of every means period, or turn the means off')
+                if (.not. warned .and. partit%mype == 0) write(*,'(a)') ME//': WARNING: the end-of-run '// &
+                    'checkpoint at '//clkstr(y, d, t)//' falls inside a '//istr(mf(i))//' '//mu(i)// &
+                    ' period of the mean "'//trim(mid(i))//'": a launch resuming from it will stop. End the run '// &
+                    'on a period boundary to continue it'
+                warned = .true.
+                exit
+            end do
+        end do
+    end subroutine check_means_periods
 
     !===========================================================================
     ! 11. restart registration and read
@@ -1084,15 +1378,20 @@ contains
             out_means_dir = trim(out_means_base)//'_r'//trim(seg_tag)
             out_snap_dir  = trim(out_snap_base)//'_r'//trim(seg_tag)
         end if
-        if (do_means) call claim_dir(out_means_dir)
-        if (do_snap)  call claim_dir(out_snap_dir)
-
-        ! run_config (rank 0): file + echo to stdout
+        ! the output lists first: the means-period checks need them before any folder is claimed
+        if (do_means) call get_list(nml_means, 'means', cfg_m, list_m, nlist_m)
+        if (do_snap)  call get_list(nml_snap,  'snap',  cfg_s, list_s, nlist_s)
+        call check_means_periods()
+        ! the run_config path (segment.txt names it, so it is set before claim_dir)
         if (r_restart) then
             cfg_path = trim(run_dir)//'/run_config_r'//trim(seg_tag)//'.txt'
         else
             cfg_path = trim(run_dir)//'/run_config.txt'
         end if
+        if (do_means) call claim_dir(out_means_dir)
+        if (do_snap)  call claim_dir(out_snap_dir)
+
+        ! run_config (rank 0): file + echo to stdout
         if (partit%mype == 0) then
             inquire(file=trim(cfg_path), exist=ex)
             if (ex) then
@@ -1121,8 +1420,8 @@ contains
         end if
 
         ! output objects
-        if (do_means) call setup_object(oio_m, out_means_dir, nml_means, 'means')
-        if (do_snap)  call setup_object(oio_s, out_snap_dir,  nml_snap,  'snap')
+        if (do_means) call setup_object(oio_m, out_means_dir, cfg_m, list_m, nlist_m, nml_means, 'means')
+        if (do_snap)  call setup_object(oio_s, out_snap_dir,  cfg_s, list_s, nlist_s, nml_snap,  'snap')
         need_zeta = .false.
         if (do_means) need_zeta = need_zeta .or. means_has(oio_m, 'zeta') .or. means_has(oio_m, 'zeta2')
         if (do_snap)  need_zeta = need_zeta .or. means_has(oio_s, 'zeta') .or. means_has(oio_s, 'zeta2')
@@ -1154,13 +1453,14 @@ contains
         call MPI_Barrier(partit%MPI_COMM_FESOM, ierr)
     end subroutine claim_dir
 
-    subroutine setup_object(io, dir, nml, kind)
-        type(t_io_means), intent(inout) :: io
-        character(len=*), intent(in)    :: dir, nml, kind
-        type(t_io_config) :: cfg
-        type(t_io_entry)  :: list(MEANS_MAXF)
-        integer :: nlist, i
+    subroutine get_list(nml, kind, cfg, list, nlist)
+        ! an output object's field list: its namelist.io, or the built-in list
+        character(len=*),  intent(in)  :: nml, kind
+        type(t_io_config), intent(out) :: cfg
+        type(t_io_entry),  intent(out) :: list(:)
+        integer,           intent(out) :: nlist
         logical :: ok
+        integer :: i
         if (len_trim(nml) > 0) then
             call means_read_namelist(trim(nml), cfg, list, nlist, ok)
             if (.not. ok) call die('cannot open the '//kind//' namelist '//trim(nml))
@@ -1168,6 +1468,21 @@ contains
             call default_list(kind, list, nlist)
         end if
         if (nlist < 1) call die('the '//kind//' output list is empty')
+        do i = 1, nlist     ! checked here too: check_means_periods reads op, unit and freq first
+            if (trim(list(i)%op) /= 'mean' .and. trim(list(i)%op) /= 'snap') &
+                call die('output '//trim(list(i)%id)//': op must be mean or snap')
+            if (index('ymdhs', list(i)%unit) == 0) &
+                call die('output '//trim(list(i)%id)//': unit must be y, m, d, h or s')
+        end do
+    end subroutine get_list
+
+    subroutine setup_object(io, dir, cfg, list, nlist, nml, kind)
+        type(t_io_means),  intent(inout) :: io
+        character(len=*),  intent(in)    :: dir, nml, kind
+        type(t_io_config), intent(in)    :: cfg
+        type(t_io_entry),  intent(in)    :: list(:)
+        integer,           intent(in)    :: nlist
+        integer :: i
         call means_init(io, trim(dir), mesh, partit, calendar='noleap', &
                         chunk_horiz=cfg%chunk_horiz, n_writers=cfg%n_writers, &
                         chunk_time=cfg%chunk_time, chunk_vert=cfg%chunk_vert, &
@@ -1376,6 +1691,8 @@ contains
         write(u,'(a)') 'out.snap = '//pick(do_snap, out_snap_dir, 'off')
         write(u,'(a)') 'out.namelist_means = '//pick(len_trim(nml_means) > 0, nml_means, 'built-in')
         write(u,'(a)') 'out.namelist_snap = '//pick(len_trim(nml_snap) > 0, nml_snap, 'built-in')
+        write(u,'(a)') 'out.list_means = '//pick(do_means, list_str(list_m, nlist_m), 'off')
+        write(u,'(a)') 'out.list_snap = '//pick(do_snap, list_str(list_s, nlist_s), 'off')
         write(u,'(a)') 'mesh.path = '//trim(mesh_dir)
         write(u,'(a)') 'mesh.nod2D = '//istr(mesh%nod2D)
         write(u,'(a)') 'mesh.elem2D = '//istr(mesh%elem2D)
@@ -1387,6 +1704,7 @@ contains
         write(u,'(a)') 'mesh.wall_maxdev_s = '//rstr(wall_dev(1))
         write(u,'(a)') 'mesh.wall_maxdev_n = '//rstr(wall_dev(2))
         write(u,'(a)') 'grid.cyclic_deg = '//rstr(cyclic_deg)
+        write(u,'(a)') 'grid.cyclic_source = '//trim(cyc_source)
         write(u,'(a)') 'grid.rotation = 0 0 0 (force_rotation false)'
         write(u,'(a)') 'grid.lat_s = '//rstr(lat_s)
         write(u,'(a)') 'grid.lat_n = '//rstr(lat_n)

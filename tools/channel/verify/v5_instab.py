@@ -6,7 +6,10 @@ Instability: from run.log the first day max|uv| exceeds 1 m/s (the jet, DW15: > 
 two relaxation zones) of x minus its zonal mean, per snapshot; reported as a time series and the
 first day it exceeds --eddy-ssh (default 0.05 m).
 
-    python3 v5_instab.py <run_dir> [--eddy-ssh 0.05]
+The ssh and u snapshots must be complete (field_problems) first; days count from the launch start
+(absolute model times decoded per store).
+
+    python3 v5_instab.py <run_dir> [--eddy-ssh 0.05]      (exit 0 = PASS, 1 = FAIL)
 """
 import argparse
 import glob
@@ -14,7 +17,8 @@ import os
 
 import numpy as np
 
-from chan_common import lat_rows, read_config, read_diag, read_field, verdict
+from chan_common import DAY, field_problems, finish, lat_rows, read_config, read_diag, read_field, \
+    segment_start_abs
 
 ap = argparse.ArgumentParser()
 ap.add_argument('run')
@@ -37,6 +41,11 @@ first_eddy = None
 if glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
     s, t, lon, lat = read_field(snap, 'ssh')
     u, tu, lonu, latu = read_field(snap, 'u')
+    prob = field_problems(cfg, snap, 'snap', 'ssh', s, t) + field_problems(cfg, snap, 'snap', 'u', u, tu)
+    for p in prob:
+        print(f'  FAIL: {p}')
+    if prob:
+        finish(False, 'V5')
     band = (lat > lat_s + wdeg) & (lat < lat_n - wdeg)
     bandu = (latu > lat_s + wdeg) & (latu < lat_n - wdeg)
     rows, inv = lat_rows(lat)
@@ -53,7 +62,7 @@ if glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
         eu = eddy_rms(u[i, 0], invu, len(rowsu), bandu)
         cnt = np.bincount(invu, minlength=len(rowsu))
         zmu = np.bincount(invu, weights=u[i, 0], minlength=len(rowsu)) / np.maximum(cnt, 1)
-        day = t[i] / 86400.0
+        day = (t[i] - segment_start_abs(cfg)) / DAY
         if first_eddy is None and es > a.eddy_ssh:
             first_eddy = day
         if i % 6 == 0 or i == len(t) - 1:
@@ -61,4 +70,5 @@ if glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
     print(f'  first snapshot with eddy RMS ssh > {a.eddy_ssh:g} m: '
           f'{"day %.0f" % first_eddy if first_eddy is not None else "none"}')
 ok = done and k1 is not None and d['day'][k1] <= 182.5 and first_eddy is not None and first_eddy <= 182.5
-print(f'V5 {verdict(ok)} (completed; jet > 1 m/s and eddies within half a year)')
+print('  criteria: completed; jet > 1 m/s and eddies within half a year')
+finish(ok, 'V5')
