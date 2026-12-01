@@ -90,7 +90,7 @@ MUTANTS = [
     ('seam_tri', AR, 'seam = (lw.max(axis=1) - lw.min(axis=1)) > P / 2', 'seam = lw[:, 0] < -1',
      ['test_map_triangulation_closes_the_seam']),
     ('kite', CA, "wk = 0.5 * (np.roll(t, 1, axis=1) + t) / t.sum(axis=1, keepdims=True)",
-     "wk = np.full(t.shape, 0.25)", []),   # guarded by test_mesh_files_reproduce_the_model_kite_areas once E1 runs exist
+     "wk = np.full(t.shape, 0.25)", ['test_mesh_files_reproduce_the_model_kite_areas']),   # needs the E1 runs
     ('refusal_status', AR, "        print(f'analyse_run: REFUSED {a.run_dir}: {e}')\n        return 1",
      "        print(f'analyse_run: REFUSED {a.run_dir}: {e}')\n        return 0", ['test_window_not_in_run_refused']),
     ('mesh_area_metric', CA, 'area = sarea * np.cos(np.radians(cy)) * np.radians(1.0) ** 2 * r_earth ** 2',

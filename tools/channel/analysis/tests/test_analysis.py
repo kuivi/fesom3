@@ -961,27 +961,22 @@ def test_mesh_files_reproduce_the_model_areas():
     assert set(map(tuple, np.sort(md.edges, 1))) == set(map(tuple, np.sort(mf.edges, 1)))
 
 
-def _runs_on_meshom_meshes():
-    """run folders under runs/ that have a mesh diag and a mesh with transitions (E1 and later)"""
-    import glob
-    out = []
-    found = glob.glob(f'{PROJECT}/runs/*/fesom.mesh.diag.zarr') + glob.glob(f'{PROJECT}/runs/*/*/fesom.mesh.diag.zarr')
-    for d in sorted(found):
-        run = os.path.dirname(d)
-        try:
-            cfg = ca.cc.read_config(run)
-            if ca.read_meta(cfg['mesh.path'])['kind'] in ('merid', 'zonal'):
-                out.append((run, cfg['mesh.path'], float(cfg['grid.cyclic_deg'])))
-        except (OSError, KeyError):
-            continue
-    return out[:1]
+E1_KITE_RUNS = ('e1_off_m1', 'e1_cen_m1')   # the two transition meshes: orthogonal "off" and "centroid"
 
 
-@pytest.mark.skipif(not _runs_on_meshom_meshes(), reason='no run on a meshom mesh yet (E1)')
-def test_mesh_files_reproduce_the_model_kite_areas():
-    """irregular quads and triangles: the kite weights of the nodal areas as the model computes them"""
-    run, mesh_dir, period = _runs_on_meshom_meshes()[0]
+@pytest.mark.parametrize('name', E1_KITE_RUNS)
+def test_mesh_files_reproduce_the_model_kite_areas(name):
+    """irregular quads and triangles of the meshom transitions: element areas, the kite weights of the nodal
+    areas and the edges from the mesh files as the model computed them (the E1 mesh diag stores)"""
+    run = f'{PROJECT}/runs/{name}'
+    if not os.path.isdir(f'{run}/fesom.mesh.diag.zarr'):
+        pytest.skip(f'no mesh diag store of {name}')
+    cfg = ca.cc.read_config(run)
+    mesh_dir = os.path.join(run, cfg['mesh.path'])
+    assert ca.read_meta(mesh_dir)['kind'] == 'merid'
+    period = float(cfg['grid.cyclic_deg'])
     md = ca.load_mesh_diag(os.path.join(run, 'fesom.mesh.diag.zarr'), period)
     mf = ca.load_mesh_files(mesh_dir, period)
     np.testing.assert_allclose(mf.elem_area, md.elem_area, rtol=1e-10)
     np.testing.assert_allclose(mf.nod_area_lev, md.nod_area_lev, rtol=1e-10)
+    assert set(map(tuple, np.sort(md.edges, 1))) == set(map(tuple, np.sort(mf.edges, 1)))
