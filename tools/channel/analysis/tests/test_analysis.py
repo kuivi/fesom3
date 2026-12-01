@@ -371,6 +371,10 @@ META_MERID = ('name: ch40_merid_off\nfine box (ORCA12): 9.000 - 31.000 E, beyond
               'transition middles 7.375 E and 32.625 E\n')
 META_ZONAL = ('name: ch385_zonal_off\nfine part (ORCA12) north of 38.7739 N; frame (39 fine steps = 13 coarse rows) '
               '36.1954 - 38.7739 N; coarse part (ORCA025) south of 36.1954 N; transition middle 37.4847 N (ORCA025)\n')
+META_LADDER = ('name: ch42_ladder_off\nfine part (ORCA12) south of 35.1802 N; ladder strip 35.1802 - 39.7417 N (ORCA025 '
+               'F row 324 to ORCA12 F row 1042 of the southern build: 69 fine rows = 23 coarse rows, 42 strip rows; '
+               'coarse row index middle 335.5); strip middle 37.4610 N; coarse part (ORCA025) north of 39.7417 N\n'
+               'seam longitude: 0 E (= 42 E), the ORCA025 F column 1148 of the southern build\n')
 
 
 def test_parse_meta_formats():
@@ -380,6 +384,13 @@ def test_parse_meta_formats():
     assert d['strips_lon'] == [(5.75, 9.0), (31.0, 34.25)] and d['middles_lon'] == [7.375, 32.625]
     z = ca.parse_meta(META_ZONAL)
     assert z['kind'] == 'zonal' and z['fine_lat'] == (38.7739, 90.0) and z['strips_lat'] == [(36.1954, 38.7739)]
+    assert z['middles_lat'] == [37.4847]
+
+
+def test_parse_meta_ladder_strip():
+    z = ca.parse_meta(META_LADDER)
+    assert z['kind'] == 'zonal' and z['fine_lat'] == (-90.0, 35.1802)
+    assert z['strips_lat'] == [(35.1802, 39.7417)] and z['middles_lat'] == [37.461]
 
 
 def test_fine_and_coarse_masks():
@@ -603,6 +614,20 @@ def test_end_to_end_synthetic_run(synth_run, synth_nc):
     assert ds['std_w_mid'].attrs['depth'] == 30.0
     for v in ('R_eddy', 'R_ref', 'R_diff'):
         check(v + '_vint', own_prof((exp[v] * dz[:, None]).sum(0), a, band, col, NB_LON))
+    # the same quantities along latitude (surface and mid-depth only), for transitions along a parallel
+    erow = own_rows(m.elem_lat)
+    check('std_ssh_lat', own_prof(exp['std_ssh'], a, band, row, NB_LAT))
+    for v, (x, w, sel, bid) in layer.items():
+        rid = erow if bid is ecol else row
+        p = own_prof(x, w, sel, rid, NB_LAT)
+        check(v + '_surf_lat', p[L_SURF])
+        check(v + '_mid_lat', p[L_MID])
+        assert ds[v + '_mid_lat'].attrs['depth'] == 20.0 and ds[v + '_surf_lat'].dims == ('lat',)
+    p = own_prof(exp['std_w'], wv, band, row, NB_LAT)
+    check('std_w_surf_lat', p[V_SURF])
+    check('std_w_mid_lat', p[V_MID])
+    for v in ('R_eddy', 'R_ref', 'R_diff'):
+        check(v + '_vint_lat', own_prof((exp[v] * dz[:, None]).sum(0), a, band, row, NB_LAT))
     # grid-scale noise: time-mean w, std(w), w snapshots (years 2-5: 4 x 5 snapshots)
     snaps = [synth.snap_field(m, y, d).astype(np.float64) for y in (2, 3, 4, 5) for d in synth.snap_days()]
     rs = [own_residual(f, m.edges, a) for f in snaps]
@@ -961,27 +986,22 @@ def test_mesh_files_reproduce_the_model_areas():
     assert set(map(tuple, np.sort(md.edges, 1))) == set(map(tuple, np.sort(mf.edges, 1)))
 
 
-def _runs_on_meshom_meshes():
-    """run folders under runs/ that have a mesh diag and a mesh with transitions (E1 and later)"""
-    import glob
-    out = []
-    found = glob.glob(f'{PROJECT}/runs/*/fesom.mesh.diag.zarr') + glob.glob(f'{PROJECT}/runs/*/*/fesom.mesh.diag.zarr')
-    for d in sorted(found):
-        run = os.path.dirname(d)
-        try:
-            cfg = ca.cc.read_config(run)
-            if ca.read_meta(cfg['mesh.path'])['kind'] in ('merid', 'zonal'):
-                out.append((run, cfg['mesh.path'], float(cfg['grid.cyclic_deg'])))
-        except (OSError, KeyError):
-            continue
-    return out[:1]
+E1_KITE_RUNS = ('e1_off_m1', 'e1_cen_m1')   # the two transition meshes: orthogonal "off" and "centroid"
 
 
-@pytest.mark.skipif(not _runs_on_meshom_meshes(), reason='no run on a meshom mesh yet (E1)')
-def test_mesh_files_reproduce_the_model_kite_areas():
-    """irregular quads and triangles: the kite weights of the nodal areas as the model computes them"""
-    run, mesh_dir, period = _runs_on_meshom_meshes()[0]
+@pytest.mark.parametrize('name', E1_KITE_RUNS)
+def test_mesh_files_reproduce_the_model_kite_areas(name):
+    """irregular quads and triangles of the meshom transitions: element areas, the kite weights of the nodal
+    areas and the edges from the mesh files as the model computed them (the E1 mesh diag stores)"""
+    run = f'{PROJECT}/runs/{name}'
+    if not os.path.isdir(f'{run}/fesom.mesh.diag.zarr'):
+        pytest.skip(f'no mesh diag store of {name}')
+    cfg = ca.cc.read_config(run)
+    mesh_dir = os.path.join(run, cfg['mesh.path'])
+    assert ca.read_meta(mesh_dir)['kind'] == 'merid'
+    period = float(cfg['grid.cyclic_deg'])
     md = ca.load_mesh_diag(os.path.join(run, 'fesom.mesh.diag.zarr'), period)
     mf = ca.load_mesh_files(mesh_dir, period)
     np.testing.assert_allclose(mf.elem_area, md.elem_area, rtol=1e-10)
     np.testing.assert_allclose(mf.nod_area_lev, md.nod_area_lev, rtol=1e-10)
+    assert set(map(tuple, np.sort(md.edges, 1))) == set(map(tuple, np.sort(mf.edges, 1)))
