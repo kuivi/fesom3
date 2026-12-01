@@ -418,9 +418,9 @@ _NUM = r'([-+]?\d+(?:\.\d*)?)'
 def parse_meta(text):
     """What the mesh's meta.txt says about its resolution parts.
     kind: 'uniform' (tools/channel/make_channel_mesh.py), 'merid' (meshom frame, transitions along
-    meridians: fine box in longitude), 'zonal' (meshom C1: fine part north or south of a latitude),
-    'unknown'. fine_lon / fine_lat: (a, b) or None; strips_lon / strips_lat: [(a, b), ...] the
-    transition frames; middles_lon: the transition middles."""
+    meridians: fine box in longitude), 'zonal' (meshom C1 / C2: fine part north or south of a latitude,
+    a frame or a ladder strip between), 'unknown'. fine_lon / fine_lat: (a, b) or None; strips_lon /
+    strips_lat: [(a, b), ...] the transition frames or strips; middles_lon / middles_lat: their middles."""
     out = dict(kind='unknown', fine_lon=None, fine_lat=None, strips_lon=[], strips_lat=[], middles_lon=[],
                middles_lat=[], name='')
     m = re.search(r'^name:\s*(\S+)', text, re.M)
@@ -441,14 +441,14 @@ def parse_meta(text):
         if m:
             out['middles_lon'] = [float(m.group(1)), float(m.group(2))]
         return out
-    m = re.search(rf'^fine part \([^)]*\)\s+(north|south) of\s+{_NUM}\s*N;\s*frame \([^)]*\)\s*{_NUM}\s*-\s*{_NUM}\s*N',
-                  text, re.M)
+    m = re.search(rf'^fine part \([^)]*\)\s+(north|south) of\s+{_NUM}\s*N;\s*(?:frame \([^)]*\)|ladder strip)\s*'
+                  rf'{_NUM}\s*-\s*{_NUM}\s*N', text, re.M)
     if m:
         out['kind'] = 'zonal'
         x = float(m.group(2))
         out['fine_lat'] = (x, 90.0) if m.group(1) == 'north' else (-90.0, x)
         out['strips_lat'] = [(float(m.group(3)), float(m.group(4)))]
-        m = re.search(rf'transition middle\s+{_NUM}\s*N', text)
+        m = re.search(rf'(?:transition|strip) middle\s+{_NUM}\s*N', text)
         if m:
             out['middles_lat'] = [float(m.group(1))]
     return out

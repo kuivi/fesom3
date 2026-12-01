@@ -107,6 +107,7 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
     frames = ca.frames_mask(band, fine, coarse)
     band_e = ca.band_mask(mesh.elem_lat, lat_s, lat_n, width)
     ilon_e = np.where(band_e, lb.index(mesh.elem_lon), -1)
+    ilat_e = np.where(band_e, latb.index(mesh.elem_lat), -1)
     fine_e = ca.fine_mask(mesh.elem_lon, mesh.elem_lat, rmeta, band_e, fine_margin, fine_lon, fine_lat)
     coarse_e = ca.coarse_mask(mesh.elem_lon, mesh.elem_lat, rmeta, band_e, fine_margin)
     frames_e = ca.frames_mask(band_e, fine_e, coarse_e)
@@ -183,26 +184,34 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
     def put(name, dims, arr, units, long, **extra):
         V[name] = (dims, arr, dict(units=units, long_name=long, **extra))
 
-    def put3(name, x, w, idx, layer, units, long):
+    def put3(name, x, w, idx, idx_lat, layer, units, long):
         p = prof(x, w, idx)
         ks, km = (L, S) if layer else (LS, LM)
         dd = dl if layer else dv
         put(name, ('nz1' if layer else 'nz', 'lon'), p, units, long)
         put(name + '_surf', ('lon',), p[ks], units, long + f' at {dd[ks]:g} m', depth=float(dd[ks]))
         put(name + '_mid', ('lon',), p[km], units, long + f' at {dd[km]:g} m', depth=float(dd[km]))
+        for k, tag in ((ks, '_surf'), (km, '_mid')):        # along latitude: surface and mid-depth only
+            q = ca.bin_mean(x[k], w[k] if np.ndim(w) == 2 else w, idx_lat, latb.n)
+            put(name + tag + '_lat', ('lat',), q, units, long + f' at {dd[k]:g} m, along latitude',
+                depth=float(dd[k]))
         return p
 
-    put('std_ssh', ('lon',), prof(std_ssh, mesh.nod_area, ilon), 'm', 'std of SSH (bin mean of the node std)')
-    put3('std_T', std_T, wl, ilon, True, 'K', 'std of temperature')
-    put3('std_w', std_w, wv, ilon, False, 'm/s', 'std of vertical velocity')
-    put3('std_zeta', std_zeta, wl, ilon, True, '1/s', 'std of relative vorticity')
-    put3('eke', eke, we, ilon_e, True, 'm2/s2', 'eddy kinetic energy 0.5 (Var u + Var v)')
-    put3('R_eddy', R_eddy, wl, ilon, True, 'W/m3', 'eddy conversion g rho0 alpha (<T w> - <T><w>) (not DW15 R)')
-    put3('R_ref', R_ref, wl, ilon, True, 'W/m3', 'reference-density conversion g rho0 alpha (<T w> - Tref <w>)')
-    put3('R_diff', R_diff, wl, ilon, True, 'W/m3', 'R_ref - R_eddy = g rho0 alpha (<T> - Tref) <w>')
-    put3('mean_u', M['u'], we, ilon_e, True, 'm/s', 'time-mean zonal velocity')
+    a_n = mesh.nod_area
+    put('std_ssh', ('lon',), prof(std_ssh, a_n, ilon), 'm', 'std of SSH (bin mean of the node std)')
+    put('std_ssh_lat', ('lat',), ca.bin_mean(std_ssh, a_n, ilat, latb.n), 'm', 'std of SSH along latitude')
+    put3('std_T', std_T, wl, ilon, ilat, True, 'K', 'std of temperature')
+    put3('std_w', std_w, wv, ilon, ilat, False, 'm/s', 'std of vertical velocity')
+    put3('std_zeta', std_zeta, wl, ilon, ilat, True, '1/s', 'std of relative vorticity')
+    put3('eke', eke, we, ilon_e, ilat_e, True, 'm2/s2', 'eddy kinetic energy 0.5 (Var u + Var v)')
+    put3('R_eddy', R_eddy, wl, ilon, ilat, True, 'W/m3', 'eddy conversion g rho0 alpha (<T w> - <T><w>) (not DW15 R)')
+    put3('R_ref', R_ref, wl, ilon, ilat, True, 'W/m3', 'reference-density conversion g rho0 alpha (<T w> - Tref <w>)')
+    put3('R_diff', R_diff, wl, ilon, ilat, True, 'W/m3', 'R_ref - R_eddy = g rho0 alpha (<T> - Tref) <w>')
+    put3('mean_u', M['u'], we, ilon_e, ilat_e, True, 'm/s', 'time-mean zonal velocity')
     for nm, x in (('R_eddy', R_eddy), ('R_ref', R_ref), ('R_diff', R_diff)):
-        put(nm + '_vint', ('lon',), prof(vint(x), mesh.nod_area, ilon), 'W/m2', f'vertical integral of {nm}')
+        put(nm + '_vint', ('lon',), prof(vint(x), a_n, ilon), 'W/m2', f'vertical integral of {nm}')
+        put(nm + '_vint_lat', ('lat',), ca.bin_mean(vint(x), a_n, ilat, latb.n), 'W/m2',
+            f'vertical integral of {nm} along latitude')
 
     # ---- grid-scale noise ------------------------------------------------------------------------
     if not mesh.flat_bottom():

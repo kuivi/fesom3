@@ -326,6 +326,7 @@ positive down):
 | `*_vint` | vertical integral of R [W/m2] |
 | `mean_u` | time-mean zonal velocity (the jet) |
 | `<q>_surf`, `<q>_mid` | the sections at the surface (layer 0 at 5 m; for w the level at 10 m: w at 0 m is the free-surface motion in linfs) and at mid-depth (the layer / level nearest half the bottom depth); the depth is in the attribute `depth` |
+| `std_ssh_lat`, `<q>_surf_lat`, `<q>_mid_lat`, `R_*_vint_lat` (`lat`) | the same along latitude (bin means over all longitudes of the band, surface and mid-depth only): the profiles across a zonal frame or ladder strip |
 | `noise_<f>`, `noise_rel_<f>`, `noise_local_<f>` (`nz`, `lon`), `*_lat` (`nz`, `lat`) | grid-scale noise of f = `wmean` (time-mean w), `wstd` (std(w)), `wsnap` (w in every snapshot of the window, RMS over time): residual r_i = f_i - (area-weighted mean of i's edge neighbours), RMS per bin, divided by the RMS of f in the fine part (`noise`), by the RMS of r there (`noise_rel`, 1 in the fine part), or by the RMS of f in the same bin (`noise_local`: the share of grid-scale content in the local field, comparable between meshes and runs). A divisor of 0 (e.g. w at the bottom level) gives a missing value, never a division |
 | `noise_expect_<f>`, `noise_excess_<f>` (and `*_lat`) | the expected `noise_local` without a transition effect: the power law n_f (h/h_f)^p through the run's own fine and coarse plateaus (medians over the fine / coarse bins, h = `h_km`), evaluated at each bin's h; on a mesh without frames the fine plateau; when the fine and coarse parts have nearly the same h (\|log(h_c/h_f)\| < 0.1: a uniform run measured over the strips of a transition mesh) the mean of the two plateaus, p = NaN (`expect_flat` = 1). `noise_excess` = `noise_local` / `noise_expect` (1 = as expected) |
 | `noise_geom_<f>`, `noise_excess_geom_<f>` (and `*_lat`) | the stencil-geometry part of the residual: an asymmetric neighbour stencil (the frames: centroid offset 0.10-0.14 grid steps) gives a smooth field a first-order residual -d . grad f (d = offset of the area-weighted neighbour centroid, grad f by least squares over the neighbour differences). `noise_geom` = its RMS / field RMS in the bin (0 on a symmetric stencil); `noise_excess_geom` = `noise_local` / sqrt(`noise_expect`^2 + `noise_geom`^2), the excess above plateaus and geometry. Checked on the meshom meshes with smooth analytic fields: frame excess 1.12-1.77 from the geometry alone, 1.01-1.04 above it |
@@ -343,8 +344,8 @@ fine / coarse definition: equal text = same regions), `strips_lon/_lat` (the tra
 `run_config`, `analysis_code` (git describe of the analysis code), `created`, `command`.
 
 **Fine part.** Uniform meshes: the whole band. meshom meshes: the fine box of meta.txt
-("fine box (ORCA12): 9.000 - 31.000 E", or "fine part (ORCA12) north of ... N" for the zonal mesh)
-shrunk by `--fine-margin` (1 deg) away from the frames. Coarse part: outside the frames by the same
+("fine box (ORCA12): 9.000 - 31.000 E", or "fine part (ORCA12) north of ... N; frame (...) a - b N" for a
+zonal frame, "fine part (ORCA12) south of ... N; ladder strip a - b N" for a ladder mesh) shrunk by `--fine-margin` (1 deg) away from the frames. Coarse part: outside the frames by the same
 margin. Frames: the rest of the band (frames and margins). The zonal mesh's fine part is a latitude
 strip (39.8-43.4 N), and statistics of a uniform run differ between that strip and the whole band
 (e0_q4: std SSH x1.14, std w x1.15): to compare C1 with a uniform run, analyse the uniform run with
