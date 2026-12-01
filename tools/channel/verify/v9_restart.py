@@ -2,7 +2,9 @@
 """V9 / V9b restart exactness: an uninterrupted run vs the same run split into launches
 (checkpoint + resume).
 
-1. The two run folders must differ; the straight run must be one launch (not resumed); the split run
+1. The two run folders must differ, and so must every folder read (each launch's output folders and
+   the two restart folders, from run_config, resolved against the launch directory); the straight run
+   must be one launch (not resumed); the split run
    must hold a PROVEN resumed launch: an out_snap_r<tag>/ (or out_means_r<tag>/) folder whose
    run_config_r<tag>.txt says run.resumed = true and whose stores have records.
 2. run_config: straight vs every launch of the split run, equal except time.nsteps (and, for a
@@ -24,8 +26,8 @@ import re
 
 import numpy as np
 
-from chan_common import (clock_tag, config_diff, distinct_runs, field_problems, finish, output_entries,
-                         read_config, read_field, segment_config)
+from chan_common import (clock_tag, config_diff, distinct_dirs, distinct_runs, field_problems, finish,
+                         output_entries, read_config, read_field, segment_config)
 from zarr_np import list_arrays, read_array
 
 ap = argparse.ArgumentParser()
@@ -58,6 +60,16 @@ def launches(run):
 
 
 cs, ls = read_config(a.straight), launches(a.split)
+data = [d for kind in ('snap', 'means') for d in [cs.get(f'out.{kind}', 'off')] if d != 'off']
+data += [d for _, dirs in ls for d in dirs.values() if d]
+distinct_dirs(data, 'V9', 'output folders of the straight run and of the launches')
+
+
+def restart_dir(run, cfg):
+    return cfg.get('run.restart') or os.path.join(run, 'restart')
+
+
+distinct_dirs([restart_dir(a.straight, cs), restart_dir(a.split, ls[-1][0])], 'V9', 'restart folders')
 if cs.get('run.resumed') != 'false' or glob.glob(os.path.join(a.straight, 'out_*_r*')):
     bad(f'the straight run {a.straight} is not a single cold launch')
 resumed = [(c, d) for c, d in ls[1:] if c.get('run.resumed') == 'true']
@@ -80,13 +92,12 @@ for c, _ in ls:
 
 
 # ---- 3. checkpoints ----
-def latest(run):
-    rd = os.path.join(run, 'restart')
+def latest(rd):
     with open(os.path.join(rd, 'restart.latest')) as f:
         return os.path.join(rd, f.read().split()[0])
 
 
-ca, cb = latest(a.straight), latest(a.split)
+ca, cb = latest(restart_dir(a.straight, cs)), latest(restart_dir(a.split, ls[-1][0]))
 if os.path.basename(ca) != os.path.basename(cb):
     bad(f'newest checkpoints differ in time: {os.path.basename(ca)} / {os.path.basename(cb)}')
 nst = narr = ndiff = 0

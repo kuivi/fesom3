@@ -23,7 +23,9 @@ change any library module. Everything below is in the first comment block of the
    `tools/channel/partition.sh` for `fesom_ini`; the partition was computed with its `cyclic_length`)
    must hold `cyclic_length` equal to `FESOM3_CYCLIC_DEG` to 1e-9 deg, and at least one must exist; the
    run stops otherwise (`check_cyclic_namelists`). The geometric checks below cannot catch a period that
-   is a little off: 38.6 deg on a 38.5-deg mesh passes them. Then
+   is a little off: 38.6 deg on a 38.5-deg mesh passes them. Accepted risk: this proves
+   that the run uses the partition's value, not that the partition used the right one; our partitions
+   took the period from each mesh's `meta.txt` (uniform meshes: edge counts as predicted). Then
    `read_mesh(..., 0, 0, 0, FESOM3_CYCLIC_DEG, force_rotation=.false.)`: no rotation, the
    cyclic length from the environment (default 40 deg). Then it checks the mesh and stops with a
    message on: wall-flagged nodes (`nod2d.out` flag 1) whose median latitude per wall is more than
@@ -66,8 +68,9 @@ change any library module. Everything below is in the first comment block of the
    `.clock` and the checkpoint named by `restart.latest` are written one after the other, so a launch
    killed between them leaves a new checkpoint with the old clock. The time in the checkpoint's
    `checkpoint.json` (and its folder name `fesom.YYYY.DDD.SSSSS`) must equal the clock in year, day and
-   seconds (86400 s of day d = 0 s of day d+1, as `clock_init` normalises), else the run stops and names
-   both. A selected checkpoint with a cold-start clock, or a resume clock without a checkpoint, stops too.
+   seconds (86400 s of day d = 0 s of day d+1, as `clock_init` normalises), else the run stops, names
+   both and prints the repair (section 3, "Repairing a clock"). A selected checkpoint with a cold-start
+   clock, or a resume clock without a checkpoint, stops too.
    **The output means and the checkpoints must line up** (`check_means_periods`, see "Segments" below).
 8. **Resumed launches write new folders**: field output keeps no restart state, so a launch that
    starts from a checkpoint at clock `YYYY.DDD.SSSSS` writes into `out_means_r<YYYY.DDD.SSSSS>/`,
@@ -77,7 +80,9 @@ change any library module. Everything below is in the first comment block of the
 9. **`run_config.txt`** (key = value): every effective value, the mesh path and wall check results,
    the zbar list, dt, the git commit (`FESOM3_GIT`), the rank count, and the raw values of the
    module-read knobs. Prefixes `run.`, `out.`, `mesh.` may differ between the runs of a comparison;
-   `grid.`, `time.`, `phys.`, `eos.`, `ic.`, `relax.`, `env.` must be equal except the knob being varied.
+   `grid.`, `time.`, `phys.`, `eos.`, `ic.`, `relax.`, `env.` must be equal except the knob being varied
+   (`grid.cyclic_source`, the sorted list of `ini_*` files that agreed, and `run.cwd`, the launch
+   directory, are never compared).
 10. **Diagnostics**: every `FESOM3_CHANNEL_DIAG_EVERY` steps (default one day) one line
     `fesom_channel: step N clock YYYY.DDD.SSSSS day X max|uv|= max|eta|= max|w|= Tmin= Tmax= cflz= halo_dT= heat= relax_src= resid= resid/heat=`.
     `heat` = sum of `T hnode areasvol` (owned nodes), `relax_src` = the cumulative relaxation source
@@ -97,7 +102,7 @@ Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the templa
 | `FESOM3_CHANNEL_RUN_DIR` | `.` | run folder: run_config, mesh diag, default output folders |
 | `FESOM3_CYCLIC_DEG` | 40 | cyclic length L [deg] |
 | `FESOM3_CHANNEL_LAT_S`, `_LAT_N` | 29.9151593474, 44.9122610802 | canonical wall latitudes |
-| `FESOM3_STEP_PER_DAY` | 144 | dt = 86400 / value |
+| `FESOM3_STEP_PER_DAY` | 144 | dt = 86400 / value; must divide 86400 (whole seconds per step, else the run stops) |
 | `FESOM3_START_CLOCK` | `0 1 1` | cold-start clock "sec day year" (noleap calendar) |
 | `FESOM3_RUN_LENGTH`, `_RUN_UNIT` | 5, y | run length from the launch's clock (y, m, d, s) |
 | `FESOM3_NSTEPS` | | step count of the launch (overrides the run length) |
@@ -147,6 +152,11 @@ folder is claimed:
   does not. Make the restart period a whole multiple of every means period (yearly means: restart every
   1, 2, ... years; daily means: any whole number of days or years). Snapshots (`snap`) are free.
 - **A resumed launch** must start at the start of a period of every mean field, else it stops.
+- **Periods that count from the launch start cannot be resumed:** `s` (steps of the launch) and `y` with
+  frequency > 1 (years since the launch's first year). A resumed launch cannot tell where the previous
+  launch's period began, so a resume with such a mean stops, and a launch with checkpoints on warns at
+  setup. Absolute periods resume: 1 y, `m` (calendar month), `d` (day of the year), `h` (seconds of the
+  day). For multi-year averages, write yearly means and average them afterwards.
 - **The end-of-run checkpoint** may fall inside a period (a 30-day test with yearly means): the driver
   writes it, prints a WARNING at setup, and a launch that resumes from it stops. To continue a run, end
   each launch on a period boundary (`FESOM3_RUN_LENGTH` in whole means periods, or `FESOM3_NSTEPS` that
@@ -155,6 +165,24 @@ folder is claimed:
 
 With the template (yearly moments, 1 y checkpoints, 5 y run length) every launch already ends on a year
 boundary.
+
+### Repairing a clock
+
+The driver writes the `.clock` right after every checkpoint, so only a launch killed between the two
+writes (or a hand edit of `restart.latest` or the clock) leaves them disagreeing; the resume then stops
+(`check_clock_vs_checkpoint`) and prints the repair. It does not recover by itself: which of the two the
+user meant is not knowable (an edited `restart.latest` usually means "go back to this checkpoint", a stale
+clock means "continue"). To resume from the checkpoint that `restart.latest` names, write
+`<restart>/<runid>.clock` as two lines:
+
+```
+0 1 <year-1>                       line 1: any time different from line 2 (it only marks a resume)
+<seconds> <day> <year>             line 2: the checkpoint's stamp, as in fesom.YYYY.DDD.SSSSS
+```
+
+e.g. for `fesom.0001.020.86400` line 2 is `86400 20 1` (clock_init reads it as 0 s of day 21), for the
+year-end checkpoint `fesom.0004.001.00000` it is `0 1 4`. Or point `restart.latest` at the checkpoint
+whose stamp the clock already holds.
 
 ### Commands
 
@@ -167,7 +195,8 @@ sbatch tools/channel/run_channel.sbatch q4_m1 /work/ab0995/a270126/projects/feso
 
 The run folder is `/work/ab0995/a270126/projects/fesom3/runs/<experiment>/` (run.log, run_config,
 `fesom.mesh.diag.zarr`, `out_means/`, `out_snap/`, `restart/`). The executable is
-`builds/intel_dp_drv/bin/fesom_channel` unless `FESOM3_CHANNEL_BIN` is set.
+`builds/intel_dp_drv3/bin/fesom_channel` (the build of the current cd-driver tree; the template's `BIN`
+line names it) unless `FESOM3_CHANNEL_BIN` is set.
 
 ## 4. Verification scripts (`tools/channel/verify/`, `module load python3`)
 
@@ -189,8 +218,14 @@ timeline (each store counts seconds from 1 January of its own year) and must inc
 field read is checked for completeness before use (`field_problems`: the record count and times the
 launch's clock gives for the field's output frequency, finite values at every wet point, the fill value
 at dry points; the wet mask comes from the mesh files `nlvls.out` and `elem2d.out`, not from the data);
-every script exits 0 on PASS and 1 on FAIL (2 on bad arguments). `run_config` records the resolved
-output lists (`out.list_means`, `out.list_snap`) that the scripts read.
+every script exits 0 on PASS and 1 on FAIL (2 on bad arguments); `v6_budget.py` without `--tol` judges
+only completeness and says COMPLETE / INCOMPLETE. `run_config` records the resolved output lists
+(`out.list_means`, `out.list_snap`) that the scripts read. The scripts take every folder they read from
+`run_config` (`out.snap`, `out.means`, `run.restart`, `mesh.path`), and a relative value there is
+relative to the directory the launch ran in (`run.cwd`; for older runs the run folder minus a relative
+`run.dir`), never to the directory the script runs in; folders that resolve to the same directory
+(symlinks, `.`) are refused where two runs are compared (V8, V9). `run.cwd` and `grid.cyclic_source`
+describe the launch, not the model, and are never compared.
 
 ## 5. Traps
 

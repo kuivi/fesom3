@@ -6,8 +6,10 @@ zero in the first run must be exactly zero in the others); and from each run.log
 check halo_dT = max |T_halo - T_owner| after the relaxation (must be exactly 0).
 
 Inputs are checked first: at least two run folders, all different, all with different rank counts
-(run.npes); their run_configs equal except run.npes (own folder paths normalised); every field of the
-snapshot list complete in every run (expected records at the expected times, finite at every wet point).
+(run.npes), and the folders actually read (out.snap of each run_config, resolved against the launch
+directory, and each run.log) all different too; their run_configs equal except run.npes (own folder
+paths normalised); every field of the snapshot list complete in every run (expected records at the
+expected times, finite at every wet point).
 
     python3 v8_mpi.py <run_np1> <run_np2> [<run_np16> ...] [--tol 1e-6]     (exit 0 = PASS, 1 = FAIL)
 PASS: halo_dT == 0 in every run and every relative difference <= tol (the SSH solver level; the
@@ -19,8 +21,8 @@ import sys
 
 import numpy as np
 
-from chan_common import config_diff, distinct_runs, field_problems, finish, output_entries, read_config, \
-    read_diag, read_field, verdict
+from chan_common import config_diff, distinct_dirs, distinct_runs, field_problems, finish, output_entries, \
+    read_config, read_diag, read_field, verdict
 
 ap = argparse.ArgumentParser()
 ap.add_argument('runs', nargs='+')
@@ -35,6 +37,11 @@ nps = [c['run.npes'] for c in cfgs]
 if len(set(nps)) != len(nps):
     print(f'V8: the runs must have different rank counts, got {nps}')
     sys.exit(2)
+if any(c.get('out.snap', 'off') == 'off' for c in cfgs):
+    print('V8: every run needs snapshot output (out.snap)')
+    sys.exit(2)
+distinct_dirs([c['out.snap'] for c in cfgs], 'V8', 'snapshot folders')
+distinct_dirs([os.path.join(r, 'run.log') for r in a.runs], 'V8', 'run logs')
 ok = True
 print('V8 runs: ' + ', '.join(f'{r} (np {n})' for r, n in zip(a.runs, nps)))
 for r, c in zip(a.runs[1:], cfgs[1:]):

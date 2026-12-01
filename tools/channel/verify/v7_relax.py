@@ -36,8 +36,9 @@ for k in ('eos.alpha', 'ic.T0y', 'ic.T0z', 'ic.pert_amp'):
     assert float(cfg[k]) == 0.0, f'V7 needs {k} = 0 (found {cfg[k]})'
 assert A0 != 0.0 and cfg['relax.on'] == 'true'
 
-T, time, lon, lat = read_field(os.path.join(a.run, 'out_snap'), 'temp')   # (t, nz1, nod2)
-prob = field_problems(cfg, os.path.join(a.run, 'out_snap'), 'snap', 'temp', T, time)
+snap = cfg['out.snap']                                  # resolved by read_config
+T, time, lon, lat = read_field(snap, 'temp')            # (t, nz1, nod2)
+prob = field_problems(cfg, snap, 'snap', 'temp', T, time)
 for p in prob:
     print(f'  FAIL: {p}')
 if prob:

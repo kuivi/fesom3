@@ -36,16 +36,19 @@ program fesom_channel
     !      into new directories <dir>_r<YYYY>.<DDD>.<SSSSS> (field output keeps no restart state).
     !      So the means and the checkpoints must line up: every periodic checkpoint must end a period
     !      of every mean field and a resumed launch must start at one, else the run stops at setup
-    !      (check_means_periods); an end-of-run checkpoint inside a period only warns.
+    !      (check_means_periods); an end-of-run checkpoint inside a period only warns. Means whose
+    !      period counts from the launch start ('s', 'y' with freq > 1) cannot be resumed at all.
     !   7. Restart as the production driver (FESOM3_RESTART + FESOM3_RESTART_IN; the channel
     !      driver defaults FESOM3_RESTART_IN to FESOM3_RESTART and creates the directory): the
     !      full production store set (restart_register_state) with a zero sea-ice state; the
     !      checkpoint is written after the relaxation; a resumed launch keeps the loaded tracer
     !      histories and uses the production resumed-step guard (lfirst only on a cold start).
     !      A resume stops unless the .clock equals the selected checkpoint's own time stamp
-    !      (check_clock_vs_checkpoint: the two files are written one after the other).
+    !      (check_clock_vs_checkpoint: the two files are written one after the other); the stop
+    !      message gives the repair. FESOM3_STEP_PER_DAY must divide 86400 (whole-second steps).
     !   8. <run>/run_config.txt (key = value; a resumed launch writes run_config_r<tag>.txt): every
-    !      effective value, mesh path, zbar, walls, dt, git commit (FESOM3_GIT), rank count.
+    !      effective value, mesh path, zbar, walls, dt, git commit (FESOM3_GIT), rank count, and the
+    !      launch directory (run.cwd) against which its relative paths resolve.
     !      Key prefixes: run./out./mesh. may differ between the runs of a comparison; grid., time.,
     !      phys., eos., ic., relax., env. must not, except the knob a comparison varies.
     !   9. Every FESOM3_CHANNEL_DIAG_EVERY steps (default 1 day) a diagnostics line: max|uv|,
@@ -641,6 +644,11 @@ contains
         spd = 144
         call env_int('FESOM3_STEP_PER_DAY', spd)
         if (spd <= 0) call die('FESOM3_STEP_PER_DAY must be positive')
+        ! a whole number of seconds per step: the clock, the output and checkpoint events (t == 86400,
+        ! mod(t, 3600 f)) and the checkpoint names fesom.YYYY.DDD.SSSSS all count whole seconds
+        if (mod(86400, spd) /= 0) call die('FESOM3_STEP_PER_DAY = '//istr(spd)//' does not divide 86400: '// &
+            'the time step must be a whole number of seconds (clock events and checkpoint names count whole '// &
+            'seconds)')
         dt = 86400.0_WP / real(spd, WP)
         ale_mode = 'linfs'
         call env_str('FESOM3_WHICH_ALE', ale_mode)
@@ -861,9 +869,9 @@ contains
         ! the cyclic_length the partition was computed with. All of them must equal FESOM3_CYCLIC_DEG to
         ! 1e-9 deg, and at least one must exist: the geometric checks in check_channel_mesh cannot tell
         ! a period a little off (38.6 on a 38.5-deg mesh passes them).
-        character(len=256) :: names(512)
+        character(len=256) :: names(512), acc(512), tmp
         character(len=4096) :: f, msg
-        integer :: nn, i, nfile, stat
+        integer :: nn, i, j, nfile, stat
         real(kind=WP) :: cl
         logical :: ok, ex
         stat = 0; msg = ''; nfile = 0
@@ -890,8 +898,20 @@ contains
                         exit
                     end if
                     nfile = nfile + 1
-                    if (len_trim(cyc_source) + len_trim(names(i)) + 2 < len(cyc_source)) &
-                        cyc_source = trim(cyc_source)//' '//trim(names(i))
+                    acc(nfile) = names(i)
+                end do
+                ! sorted (readdir order is arbitrary): run_config stays the same for the same mesh
+                do i = 2, nfile
+                    tmp = acc(i); j = i - 1
+                    do while (j >= 1)
+                        if (llt(acc(j), tmp)) exit
+                        acc(j+1) = acc(j); j = j - 1
+                    end do
+                    acc(j+1) = tmp
+                end do
+                do i = 1, nfile
+                    if (len_trim(cyc_source) + len_trim(acc(i)) + 2 < len(cyc_source)) &
+                        cyc_source = trim(cyc_source)//' '//trim(acc(i))
                 end do
                 if (stat == 0 .and. nfile == 0) then
                     stat = 1
@@ -1154,22 +1174,30 @@ contains
                         read(base(7:10), *, iostat=ios) fy
                         if (ios == 0) read(base(12:14), *, iostat=ios) fd
                         if (ios == 0) read(base(16:20), *, iostat=ios) fs
-                        if (ios /= 0 .or. fy /= jy .or. fd /= jd .or. real(fs, real64) /= jt) then
+                        if (ios /= 0) then           ! fd, fs are read only when the name parsed
                             stat = 1
-                            msg = 'checkpoint folder '//trim(base)//' and its checkpoint.json ('//trim(jstr)// &
-                                  ') disagree'
+                        else if (fy /= jy .or. fd /= jd .or. real(fs, real64) /= jt) then
+                            stat = 1
                         end if
+                        if (stat /= 0) msg = 'checkpoint folder '//trim(base)//' and its checkpoint.json ('// &
+                            trim(jstr)//') disagree'
                     end if
                     if (stat == 0) then
+                        fy = jy; fd = jd; fs = nint(jt)  ! the stamp as written, for the repair recipe
                         if (jt == 86400.0_real64) then   ! clock_init: 86400 s of day d = 0 s of day d+1
                             jt = 0.0_real64; jd = jd + 1
                         end if
                         if (jy /= yearnew .or. jd /= daynew .or. jt /= real(timenew, real64)) then
                             stat = 1
+                            write(jstr, '(i0,1x,i0,1x,i0)') fs, fd, fy
                             msg = 'the clock '//trim(RestartInPath)//trim(runid)//'.clock ('//trim(cstr)// &
                                   ' after normalisation) does not match the selected checkpoint '//rl_folder// &
-                                  ' (checkpoint.json: '//trim(jstr)//'): the launch that wrote them stopped '// &
-                                  'between the checkpoint and the clock; repair restart.latest or the clock by hand'
+                                  ' (checkpoint.json: '//trim(jstr)//' = seconds day year): the launch that '// &
+                                  'wrote them stopped between the checkpoint and the clock, or one of them was '// &
+                                  'edited. To resume from this checkpoint, write the clock as two lines: line 1 '// &
+                                  'any other time (it only marks a resume, e.g. "0 1 '//istr(fy-1)//'"), line 2 "'// &
+                                  trim(jstr)//'"; or point restart.latest at the checkpoint whose stamp is the clock '// &
+                                  '(docs/agents/channel.md, "Segments")'
                         end if
                     end if
                 end if
@@ -1240,6 +1268,37 @@ contains
         str = trim(b)
     end function clkstr
 
+    function launch_cwd() result(str)
+        ! the directory this launch runs in (libc getcwd); run_config records it as run.cwd, so that the
+        ! relative paths it holds (run.dir '.' when FESOM3_CHANNEL_RUN_DIR is unset, a relative mesh or
+        ! restart path) can be resolved later from any directory
+        use iso_c_binding, only: c_char, c_null_char, c_ptr, c_size_t, c_associated
+        interface
+            function c_getcwd(buf, size) bind(C, name='getcwd') result(p)
+                import :: c_char, c_ptr, c_size_t
+                character(kind=c_char), intent(out) :: buf(*)
+                integer(c_size_t), value :: size
+                type(c_ptr) :: p
+            end function c_getcwd
+        end interface
+        character(len=:), allocatable :: str
+        character(kind=c_char) :: buf(4096)
+        integer :: k, i
+        if (.not. c_associated(c_getcwd(buf, int(size(buf), c_size_t)))) then
+            str = 'unknown'
+            return
+        end if
+        k = 0
+        do while (k < size(buf))
+            if (buf(k+1) == c_null_char) exit
+            k = k + 1
+        end do
+        allocate(character(len=k) :: str)
+        do i = 1, k
+            str(i:i) = buf(i)
+        end do
+    end function launch_cwd
+
     subroutine check_means_periods()
         ! The output means keep no restart state: a launch starts with empty accumulators, and a
         ! period still open at the end of a launch is never written. So
@@ -1250,11 +1309,18 @@ contains
         !      a warning says that a resume from it will stop at (a).
         ! (b) and (c) replay this launch's clock (the arithmetic of mod_clock::clock) without the model.
         ! Snapshots ('snap') hold no accumulator and are free.
+        ! Periods that count from the start of each launch: 's' (steps of
+        ! the launch) and 'y' with freq > 1 (years since the launch's yearstart). A resumed launch cannot
+        ! tell where the previous launch's period began, and (a) cannot see it (the instant before a
+        ! launch always ends an 's' period, and a 'y' period when the launch starts on 1 January), so
+        ! a resume with such a mean stops here, and a launch that writes checkpoints warns at setup.
+        ! A cold start in mid-year still gets the partial-period warning of (a) for 'y' means.
+        ! Absolute periods: 1 y, m (calendar month), d (day of the year), h (seconds of the day).
         integer :: k, i, nm, n, y, d, mon, dim, ndim, mf(2*MEANS_MAXF)
         real(kind=real64) :: t
         character(len=1)  :: mu(2*MEANS_MAXF)
         character(len=64) :: mid(2*MEANS_MAXF)
-        logical :: ckpt, warned
+        logical :: ckpt, warned, rel(2*MEANS_MAXF)
         nm = 0
         do k = 1, nlist_m
             if (trim(list_m(k)%op) /= 'mean') cycle
@@ -1265,6 +1331,22 @@ contains
             nm = nm + 1; mu(nm) = list_s(k)%unit(1:1); mf(nm) = max(1, list_s(k)%freq); mid(nm) = list_s(k)%id
         end do
         if (nm == 0) return
+        do i = 1, nm
+            rel(i) = mu(i) == 's' .or. (mu(i) == 'y' .and. mf(i) > 1)
+        end do
+        ! ---- launch-relative periods: no resume; a warning when this launch writes checkpoints ----
+        do i = 1, nm
+            if (.not. rel(i)) cycle
+            if (r_restart) call die('this launch resumes at '//clkstr(yearnew, daynew, real(timenew, real64))// &
+                ' with the mean "'//trim(mid(i))//'" every '//istr(mf(i))//' '//mu(i)//': that period counts '// &
+                'from the start of each launch, so the resumed launch cannot continue the period of the launch '// &
+                'before it (the means keep no restart state). Resume only with absolute periods (1 y, m, d, h; '// &
+                'docs/agents/channel.md, "Segments")')
+            if (do_restart .and. partit%mype == 0) write(*,'(a)') ME//': WARNING: the mean "'//trim(mid(i))// &
+                '" every '//istr(mf(i))//' '//mu(i)//' counts its period from the start of this launch: a launch '// &
+                'resuming from a checkpoint of this run will stop'
+            exit
+        end do
         ! ---- (a) the instant before the first step of this launch must end a period of every mean ----
         t = real(timenew, real64); d = daynew; y = yearnew
         if (t == 0.0_real64) then
@@ -1275,7 +1357,7 @@ contains
         end if
         call month_of(d, mon, dim, ndim)
         do i = 1, nm
-            if (mu(i) == 's') cycle             ! per-step periods restart with every launch
+            if (mu(i) == 's') cycle             ! steps of this launch: always a period start
             if (cal_event(mu(i), mf(i), 0, y, yearstart, d, t, mon, dim, ndim)) cycle
             if (r_restart) call die('this launch resumes at '//clkstr(yearnew, daynew, real(timenew, real64))// &
                 ', which is not the start of a '//istr(mf(i))//' '//mu(i)//' period of the mean "'//trim(mid(i))// &
@@ -1303,6 +1385,7 @@ contains
             if (.not. ckpt .and. n /= nsteps) cycle
             do i = 1, nm
                 if (cal_event(mu(i), mf(i), n, y, yearstart, d, t, mon, dim, ndim)) cycle
+                if (.not. ckpt .and. rel(i)) cycle  ! end of run: warned above that no resume works
                 if (ckpt) call die('the checkpoint at '//clkstr(y, d, t)//' (step '//istr(n)// &
                     '; FESOM3_RESTART_LENGTH='//istr(restart_length)//' '//trim(restart_length_unit)// &
                     ') falls inside a '//istr(mf(i))//' '//mu(i)//' period of the mean "'//trim(mid(i))// &
@@ -1681,6 +1764,7 @@ contains
         write(u,'(a)') 'run.git = '//trim(git_rev)
         write(u,'(a)') 'run.npes = '//istr(partit%npes)
         write(u,'(a)') 'run.dir = '//trim(run_dir)
+        write(u,'(a)') 'run.cwd = '//launch_cwd()
         write(u,'(a)') 'run.resumed = '//lstr(r_restart)
         write(u,'(a)') 'run.segment_start = '//trim(seg_tag)
         write(u,'(a)') 'run.restart = '//pick(do_restart, restart_dir, 'off')
