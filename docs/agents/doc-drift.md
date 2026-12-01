@@ -155,3 +155,9 @@ Problems in the code itself, found while reading it (not run, not fixed).
    sequence; `fesom_channel` now stops on such a mismatch (`check_clock_vs_checkpoint`,
    [channel.md](channel.md) section 1 item 7). The production driver is unchanged
    (from the code; not reproduced with the production driver).
+   The same seconds-only comparison also warns falsely: on every resume from an end-of-day checkpoint
+   (`fesom.YYYY.DDD.86400`) `restart_read` prints `[restart] WARN: checkpoint time_sec= 8.6400000000000000E+04
+   differs from clock time_sec= 0.0000000000000000E+00 (continuing)` (`mod_io_restart.F90:1011-1017`), because it compares the checkpoint's raw seconds with the clock after
+   `clock_init` has turned 86400 s of day d into 0 s of day d+1. Seen in every V9 split run of the
+   channel driver; the production driver prints it too. Harmless, but it teaches readers to
+   ignore the one warning meant for the case above.

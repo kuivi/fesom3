@@ -36,9 +36,9 @@ print(f'  completed: {done};  max over run: max|uv| = {np.nanmax(uv):.3f} m/s, m
       f'{np.nanmax(d["max|eta|"]):.3f} m, max|w| = {np.nanmax(d["max|w|"]):.3e} m/s, cflz = {np.nanmax(d["cflz"]):.3f}')
 print(f'  first day with max|uv| > 1 m/s: {d["day"][k1]:.1f}' if k1 is not None else '  max|uv| never exceeds 1 m/s')
 lat_s, lat_n, wdeg = float(cfg['grid.lat_s']), float(cfg['grid.lat_n']), float(cfg['relax.width_deg'])
-snap = os.path.join(a.run, 'out_snap')
+snap = cfg.get('out.snap', 'off')     # resolved by read_config
 first_eddy = None
-if glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
+if snap != 'off' and glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
     s, t, lon, lat = read_field(snap, 'ssh')
     u, tu, lonu, latu = read_field(snap, 'u')
     prob = field_problems(cfg, snap, 'snap', 'ssh', s, t) + field_problems(cfg, snap, 'snap', 'u', u, tu)

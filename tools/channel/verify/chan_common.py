@@ -1,6 +1,10 @@
 """Shared helpers for the channel-driver verification scripts (tools/channel/verify/v*.py).
 
-- read_config(run_dir): <run>/run_config.txt as a dict (key = value lines).
+- read_config(run_dir): <run>/run_config.txt as a dict (key = value lines). The path-valued keys
+  (run.dir, run.restart, run.restart_in, out.means, out.snap, out.namelist_*, mesh.path) come back
+  absolute: a relative value is relative to the directory the launch ran in (run.cwd; for runs
+  written before run.cwd existed: the run folder without a relative run.dir), NOT to the directory
+  the script runs in.
 - read_diag(log): the driver's diagnostics lines ("fesom_channel: step N clock YYYY.DDD.SSSSS day X
   key=value ...") as a dict of numpy arrays (step, day = days since the launch, max|uv|, max|eta|, max|w|, Tmin, Tmax, cflz, halo_dT, heat,
   relax_src, resid, resid/heat). Several launches appended to one log come back in order.
@@ -19,8 +23,10 @@
   at dry points (the dry mask comes from the mesh files nlvls.out / elem2d.out, not from the data).
 - segment_config(run, out_dir): the run_config of the launch that wrote an output folder.
 - segment_start_abs(cfg): absolute time of a launch start.
-- config_diff(ca, cb, allowed): run_config keys that differ (own folder paths normalised).
-- distinct_runs(paths): stop unless the run folders resolve to different directories.
+- config_diff(ca, cb, allowed): run_config keys that differ (own folder paths normalised; run.cwd and
+  grid.cyclic_source, which describe the launch rather than the model, are never compared).
+- distinct_runs(paths, label) / distinct_dirs(paths, label, what): stop (exit 2) unless the run folders,
+  or the data folders the scripts actually read, resolve to different directories.
 - finish(ok, label): print '<label> PASS|FAIL' and exit 0 / 1.
 """
 import glob
@@ -43,6 +49,31 @@ _BUILTIN = {'means': ('ssh ssh2 temp temp2 w w2 wmid zeta zeta2 twmid u v u2 v2'
             'snap': ('ssh temp u v w zeta', 5, 'd', 'snap', 4)}
 
 
+PATH_KEYS = ('run.dir', 'run.restart', 'run.restart_in', 'out.means', 'out.snap', 'out.namelist_means',
+             'out.namelist_snap', 'mesh.path')
+_NOT_PATH = ('', 'off', 'built-in')
+NOT_COMPARED = {'run.cwd', 'grid.cyclic_source'}
+
+
+def _launch_dir(run_folder, cfg, name):
+    """the directory the launch ran in (relative paths of its run_config are relative to it)"""
+    if cfg.get('run.cwd', 'unknown') != 'unknown':
+        return cfg['run.cwd']
+    rf = os.path.abspath(run_folder)
+    rd = cfg.get('run.dir', '.')
+    if os.path.isabs(rd):
+        return rf          # template and verification launches: run in their run folder
+    parts = [p for p in os.path.normpath(rd).split(os.sep) if p not in ('', '.')]
+    base = rf
+    for p in reversed(parts):
+        if p == '..' or os.path.basename(base) != p:
+            print(f'{os.path.join(run_folder, name)}: run.dir = {rd} is relative and the launch directory is not '
+                  f'recorded (no run.cwd): cannot resolve the relative paths of this run_config')
+            sys.exit(2)
+        base = os.path.dirname(base)
+    return base
+
+
 def read_config(run_dir, name='run_config.txt'):
     cfg = {}
     with open(os.path.join(run_dir, name)) as f:
@@ -50,6 +81,13 @@ def read_config(run_dir, name='run_config.txt'):
             if '=' in line:
                 k, v = line.split('=', 1)
                 cfg[k.strip()] = v.strip()
+    base = None
+    for k in PATH_KEYS:
+        v = cfg.get(k)
+        if v is None or v in _NOT_PATH or os.path.isabs(v):
+            continue
+        base = base or _launch_dir(run_dir, cfg, name)
+        cfg[k] = os.path.normpath(os.path.join(base, v))
     return cfg
 
 
@@ -270,14 +308,20 @@ def config_diff(ca, cb, allowed=()):
             out[k] = re.sub(r'_r\d{4}\.\d{3}\.\d{5}', '', v)
         return out
     na, nb = norm(ca), norm(cb)
-    return sorted(k for k in set(na) | set(nb) if k not in allowed and na.get(k) != nb.get(k))
+    skip = set(allowed) | NOT_COMPARED
+    return sorted(k for k in set(na) | set(nb) if k not in skip and na.get(k) != nb.get(k))
+
+
+def distinct_dirs(paths, label, what):
+    """exit 2 unless the folders resolve (symlinks, '.', '..') to different directories"""
+    real = [os.path.realpath(p) for p in paths]
+    if len(set(real)) != len(real):
+        print(f'{label}: the {what} must differ, got {paths} (resolved {real})')
+        sys.exit(2)
 
 
 def distinct_runs(paths, label):
-    real = [os.path.realpath(p) for p in paths]
-    if len(set(real)) != len(real):
-        print(f'{label}: the run folders must differ, got {paths} (resolved {real})')
-        sys.exit(2)
+    distinct_dirs(paths, label, 'run folders')
 
 
 def lat_rows(lat, decimals=6):

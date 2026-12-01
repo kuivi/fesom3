@@ -19,7 +19,7 @@ points); an incomplete field is a FAIL and is not used for the checks.
                                                     zonal deviation <= tol; 1 = FAIL)
 """
 import argparse
-import os
+import sys
 
 import numpy as np
 
@@ -30,8 +30,10 @@ ap.add_argument('run')
 ap.add_argument('--tol', type=float, default=1e-9)
 a = ap.parse_args()
 cfg = read_config(a.run)
-snap = os.path.join(a.run, 'out_snap')
-means = os.path.join(a.run, 'out_means')
+snap, means = cfg.get('out.snap', 'off'), cfg.get('out.means', 'off')   # resolved by read_config
+if 'off' in (snap, means):
+    print(f'V4 {a.run}: needs both output objects (out.snap = {snap}, out.means = {means})')
+    sys.exit(2)
 print(f'V4 {a.run}: mesh {cfg["mesh.path"]}, momadv {cfg["phys.momadv_opt"]}, pert_amp {cfg["ic.pert_amp"]}, '
       f'np {cfg["run.npes"]}, nsteps {cfg["time.nsteps"]}')
 ok = True

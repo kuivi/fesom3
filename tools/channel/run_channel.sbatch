@@ -31,7 +31,9 @@ P=/work/ab0995/a270126/projects/fesom3
 export TMPDIR=/work/ab0995/a270126/tmp
 [ $# -ge 3 ] || { echo "usage: sbatch run_channel.sbatch <experiment> <mesh_dir> <momadv 1|2> [np]"; exit 2; }
 EXP=$1; MESH=$(readlink -f "$2"); MOMADV=$3; NP=${4:-128}
-BIN=${FESOM3_CHANNEL_BIN:-$P/builds/intel_dp_drv/bin/fesom_channel}   # the build to run
+# the build to run: default = the build of the current cd-driver tree (update this line whenever a
+# change to the driver is built into a new folder); FESOM3_CHANNEL_BIN overrides it
+BIN=${FESOM3_CHANNEL_BIN:-$P/builds/intel_dp_drv3/bin/fesom_channel}
 SRC=${FESOM3_CHANNEL_SRC:-$P/worktrees/driver}                         # its source (env.sh, git)
 RUN=$P/runs/$EXP
 GIT=/sw/spack-levante/git-2.50.1-nrsgo3/bin/git

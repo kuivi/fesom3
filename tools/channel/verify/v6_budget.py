@@ -6,7 +6,8 @@ advective leak + roundoff). Reports the final values, resid relative to heat0 an
 and the largest |resid| over the run; a table every --every days (heat change, source, residual and
 its ratios) to see whether a linfs leak grows; the step cost from the run's TIMING block. With --tol,
 PASS if max |resid|/heat0 <= tol. Every run must have reached its last step (time.nsteps); the
-verdict covers all inputs (exit 0 = PASS, 1 = FAIL; without --tol only completeness is judged).
+verdict covers all inputs (exit 0 = PASS, 1 = FAIL; without --tol only completeness is judged and
+the last line says COMPLETE / INCOMPLETE, not PASS / FAIL).
 For a linfs run with float64 snapshots of ssh and temp, it also
 compares resid with the heat in the free-surface layer, int(T_top eta area), at the snapshot days.
 
@@ -15,6 +16,7 @@ compares resid with the heat in the free-surface layer, int(T_top eta area), at 
 import argparse
 import glob
 import os
+import sys
 
 import numpy as np
 
@@ -72,7 +74,7 @@ for run in a.runs:
         spd = int(cfg['time.step_per_day'])
         print(f'  cost: step_oce {t[0]:.4f} ms/step (tracer {t[1]:.4f}, ssh {t[2]:.4f}) on {cfg["run.npes"]} ranks '
               f'= {t[0] * spd / 1000:.3f} s per model day')
-    snap = os.path.join(run, 'out_snap')
+    snap = cfg.get('out.snap', 'off')      # resolved by read_config
     if cfg['phys.which_ale'] == 'linfs' and glob.glob(os.path.join(snap, 'ssh.fesom.*.zarr')):
         # linfs: the layer between z = 0 and eta is not part of the model volume; its heat content
         # int(T_top eta area) is what the budget misses (resid = -that, if the residual is this term)
@@ -82,7 +84,7 @@ for run in a.runs:
         for p in prob:
             print(f'  FAIL: {p}')
         ok &= not prob
-        area = read_array(os.path.join(run, 'fesom.mesh.diag.zarr'), 'nod_area')
+        area = read_array(os.path.join(cfg.get('run.dir', run), 'fesom.mesh.diag.zarr'), 'nod_area')
         area = area[0] if area.ndim == 2 else area
         print(f'  {"day":>6s} {"int(T_top eta A)":>17s} {"resid":>13s} {"-resid/int":>10s}')
         for i in range(len(t)):
@@ -96,4 +98,7 @@ for run in a.runs:
         good = abs(r[k]) / heat0 <= a.tol
         ok &= good
         print(f'  {verdict(good)} (max |resid|/heat0 <= {a.tol:g})')
+if a.tol is None:                      # nothing physical was judged: say so
+    print(f'V6 {"COMPLETE" if ok else "INCOMPLETE"} (no --tol: only completeness judged)')
+    sys.exit(0 if ok else 1)
 finish(ok, 'V6')
