@@ -17,8 +17,8 @@ import os
 
 import numpy as np
 
-from chan_common import DAY, field_problems, finish, lat_rows, read_config, read_diag, read_field, \
-    segment_start_abs
+from chan_common import DAY, field_problems, finish, lat_rows, last_launch_config, read_config, read_diag, \
+    read_field, segment_start_abs
 
 ap = argparse.ArgumentParser()
 ap.add_argument('run')
@@ -26,12 +26,14 @@ ap.add_argument('--eddy-ssh', type=float, default=0.05)
 a = ap.parse_args()
 cfg = read_config(a.run)
 d = read_diag(os.path.join(a.run, 'run.log'))
-nsteps = int(cfg['time.nsteps'])
+last = last_launch_config(a.run)          # a resumed launch counts its steps from 0 again
+nsteps = int(last['time.nsteps'])
 done = d['step'][-1] == nsteps
 uv = d['max|uv|']
 k1 = np.argmax(uv > 1.0) if np.any(uv > 1.0) else None
 print(f'V5 {a.run}: mesh {cfg["mesh.path"]}, dt {cfg["time.dt"]} s, momadv {cfg["phys.momadv_opt"]}, '
-      f'np {cfg["run.npes"]}, {d["day"][-1]:.1f} of {nsteps / int(cfg["time.step_per_day"]):.0f} days')
+      f'np {cfg["run.npes"]}, {d["day"][-1]:.1f} of {nsteps / int(cfg["time.step_per_day"]):.0f} days'
+      + (f' of the launch from {last["run.segment_start"]}' if last.get('run.resumed') == 'true' else ''))
 print(f'  completed: {done};  max over run: max|uv| = {np.nanmax(uv):.3f} m/s, max|eta| = '
       f'{np.nanmax(d["max|eta|"]):.3f} m, max|w| = {np.nanmax(d["max|w|"]):.3e} m/s, cflz = {np.nanmax(d["cflz"]):.3f}')
 print(f'  first day with max|uv| > 1 m/s: {d["day"][k1]:.1f}' if k1 is not None else '  max|uv| never exceeds 1 m/s')

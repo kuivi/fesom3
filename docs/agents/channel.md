@@ -99,13 +99,18 @@ option-7 viscosity coefficient in `src/oce/oce_dyn_visc.F90`; section 2). Everyt
 
 ## 2. Environment
 
-Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the default given in the table.
+Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the default given in the table
+(the driver's built-in default). The run template `tools/channel/run_channel.sbatch` sets every knob
+explicitly, and two of its values differ from the built-in defaults: `FESOM3_RVO_UPWIND` = 0 (the
+vector-invariant form without upwinding) and `FESOM3_VISC_CAP` = 0.0078125 (1/128). A run started with
+the template therefore uses the cap and no vorticity upwinding unless the variables are exported
+before `sbatch`; `run_config.txt` records both (`phys.rvo_upwind`, `phys.visc_cap`).
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `FESOM3_MESH_DIR` | (required) | mesh folder, `dist_<NP>/` at NP > 1 |
 | `FESOM3_MOMADV_OPT` | (required) | 1 vector invariant, 2 flux form |
-| `FESOM3_RVO_UPWIND` | 1.0 | vorticity upwind blend in [0, 1] (production value) |
+| `FESOM3_RVO_UPWIND` | 1.0 | vorticity upwind blend in [0, 1] (production value; the run template sets 0) |
 | `FESOM3_CHANNEL_RUN_DIR` | `.` | run folder: run_config, mesh diag, default output folders |
 | `FESOM3_CYCLIC_DEG` | 40 | cyclic length L [deg] |
 | `FESOM3_CHANNEL_LAT_S`, `_LAT_N` | 29.9151593474, 44.9122610802 | canonical wall latitudes |
@@ -126,7 +131,7 @@ Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the defaul
 | `FESOM3_CD` | 0.001 | bottom drag |
 | `FESOM3_VISC_GAMMA0`, `_GAMMA1`, `_GAMMA2` | 0.003, 0.1, 0.285 | option-7 viscosity |
 | `FESOM3_VISC_GAMMA0_H`, `_GAMMA1_H` | 0, 0 | harmonic part |
-| `FESOM3_VISC_CAP` | 0 (off) | cap c, 0 <= c < 1: the option-7 coefficient max(γ0, γ1\|Δu\|, γ2\|Δu\|²) is limited to c·len/dt in both passes (`oce_dyn_visc.F90`, module variable `visc_cap_c`). Why: the γ2 term is applied by forward Euler and grows with \|Δu\|², so above coefficient·dt/len ≈ 1/64 (an element checkerboard on a quad mesh) it amplifies the jump cubically instead of damping it. 0 runs the original loops unchanged |
+| `FESOM3_VISC_CAP` | 0 (off) | (the run template sets 0.0078125 = 1/128) cap c, 0 <= c < 1: the option-7 coefficient max(γ0, γ1\|Δu\|, γ2\|Δu\|²) is limited to c·len/dt in both passes (`oce_dyn_visc.F90`, module variable `visc_cap_c`). Why: the γ2 term is applied by forward Euler and grows with \|Δu\|², so above coefficient·dt/len ≈ 1/64 (an element checkerboard on a quad mesh) it amplifies the jump cubically instead of damping it. 0 runs the original loops unchanged |
 | `FESOM3_MIX_PP`, `FESOM3_A_VER`, `FESOM3_K_VER` | 0.01, 1e-4, 1e-5 | PP coefficient, background viscosity and diffusivity |
 | `FESOM3_INSTABMIX_KV` | 0.1 | convective mixing coefficient |
 | `FESOM3_CHANNEL_OUT_MEANS`, `_OUT_SNAP` | `<run>/out_means`, `<run>/out_snap` | output folders, `off` disables one |
@@ -204,8 +209,9 @@ sbatch tools/channel/run_channel.sbatch q4_m1 /work/ab0995/a270126/projects/feso
 ```
 
 The run folder is `/work/ab0995/a270126/projects/fesom3/runs/<experiment>/` (run.log, run_config,
-`fesom.mesh.diag.zarr`, `out_means/`, `out_snap/`, `restart/`). The executable is
-`builds/intel_dp_drv3/bin/fesom_channel` (the build of the current cd-driver tree; the template's `BIN`
+`fesom.mesh.diag.zarr`, `out_means/`, `out_snap/`, `restart/`); `<experiment>` may name a subfolder
+(`set2/q4_m1`). The executable is
+`builds/intel_dp_drv4/bin/fesom_channel` (the build of the current cd-driver tree; the template's `BIN`
 line names it) unless `FESOM3_CHANNEL_BIN` is set.
 
 ## 4. Verification scripts (`tools/channel/verify/`, `module load python3`)

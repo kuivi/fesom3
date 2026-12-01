@@ -5,7 +5,8 @@ relaxation source since the launch) and resid = (heat - heat0) - relax_src (linf
 advective leak + roundoff). Reports the final values, resid relative to heat0 and to |relax_src|,
 and the largest |resid| over the run; a table every --every days (heat change, source, residual and
 its ratios) to see whether a linfs leak grows; the step cost from the run's TIMING block. With --tol,
-PASS if max |resid|/heat0 <= tol. Every run must have reached its last step (time.nsteps); the
+PASS if max |resid|/heat0 <= tol. Every run must have reached its last step (time.nsteps of its newest
+launch); the
 verdict covers all inputs (exit 0 = PASS, 1 = FAIL; without --tol only completeness is judged and
 the last line says COMPLETE / INCOMPLETE, not PASS / FAIL).
 For a linfs run with float64 snapshots of ssh and temp, it also
@@ -20,8 +21,8 @@ import sys
 
 import numpy as np
 
-from chan_common import DAY, field_problems, finish, read_config, read_diag, read_field, segment_start_abs, \
-    verdict
+from chan_common import DAY, field_problems, finish, last_launch_config, read_config, read_diag, read_field, \
+    segment_start_abs, verdict
 from zarr_np import read_array
 
 ap = argparse.ArgumentParser()
@@ -45,10 +46,12 @@ ok = True
 for run in a.runs:
     cfg = read_config(run)
     d = read_diag(os.path.join(run, 'run.log'))
-    done = int(d['step'][-1]) == int(cfg['time.nsteps'])
+    last = last_launch_config(run)        # a resumed launch counts its steps from 0 again
+    done = int(d['step'][-1]) == int(last['time.nsteps'])
     ok &= done
     if not done:
-        print(f'  FAIL: {run} stopped at step {int(d["step"][-1])} of {cfg["time.nsteps"]}')
+        print(f'  FAIL: {run} stopped at step {int(d["step"][-1])} of {last["time.nsteps"]} '
+              f'(launch from {last["run.segment_start"]})')
     heat0 = d['heat'][0] - d['resid'][0] - d['relax_src'][0]
     r = d['resid']
     k = int(np.nanargmax(np.abs(r)))

@@ -13,13 +13,18 @@
 #
 #   sbatch [--time=HH:MM:SS] tools/channel/run_channel.sbatch <experiment> <mesh_dir> <momadv 1|2> [np]
 #
-#   <experiment>  run folder name: /work/ab0995/a270126/projects/fesom3/runs/<experiment>/
+#   <experiment>  run folder name: /work/ab0995/a270126/projects/fesom3/runs/<experiment>/ (may contain
+#                 a subfolder, e.g. set2/q4_m1)
 #   <mesh_dir>    channel mesh folder with dist_<np>/ (tools/channel/partition.sh)
 #   <momadv>      FESOM3_MOMADV_OPT: 1 = vector invariant, 2 = flux form
 #   [np]          MPI ranks, default 128 (one compute node)
 #
 # The block below sets every knob of the channel setup to its default; export a FESOM3_* variable
 # before sbatch to override it (sbatch passes the environment; run_config.txt records the result).
+# Two defaults of this template differ from the driver's built-in ones: FESOM3_RVO_UPWIND = 0 (the
+# vector-invariant form without upwinding; the driver's default 1.0 is the FESOM3 production value)
+# and FESOM3_VISC_CAP = 1/128 (the option-7 coefficient capped at len/(128 dt); the driver's default 0
+# is off). Both only change a run's physics when exported here; the binary run by hand keeps its own.
 # Restart: checkpoints every FESOM3_RESTART_LENGTH FESOM3_RESTART_UNIT into <run>/restart (created
 # here). Submitting the same experiment again RESUMES from the newest checkpoint: the driver
 # continues the clock and writes the output of the new launch into out_means_r<tag>/,
@@ -33,7 +38,7 @@ export TMPDIR=/work/ab0995/a270126/tmp
 EXP=$1; MESH=$(readlink -f "$2"); MOMADV=$3; NP=${4:-128}
 # the build to run: default = the build of the current cd-driver tree (update this line whenever a
 # change to the driver is built into a new folder); FESOM3_CHANNEL_BIN overrides it
-BIN=${FESOM3_CHANNEL_BIN:-$P/builds/intel_dp_drv3/bin/fesom_channel}
+BIN=${FESOM3_CHANNEL_BIN:-$P/builds/intel_dp_drv4/bin/fesom_channel}
 SRC=${FESOM3_CHANNEL_SRC:-$P/worktrees/driver}                         # its source (env.sh, git)
 RUN=$P/runs/$EXP
 GIT=/sw/spack-levante/git-2.50.1-nrsgo3/bin/git
@@ -59,7 +64,7 @@ export FESOM3_RUN_LENGTH=${FESOM3_RUN_LENGTH:-5}
 export FESOM3_RUN_UNIT=${FESOM3_RUN_UNIT:-y}
 export FESOM3_WHICH_ALE=${FESOM3_WHICH_ALE:-linfs}
 # ---- physics --------------------------------------------------------------------------------
-export FESOM3_RVO_UPWIND=${FESOM3_RVO_UPWIND:-1.0}
+export FESOM3_RVO_UPWIND=${FESOM3_RVO_UPWIND:-0}             # driver default 1.0 (production)
 export FESOM3_EOS=${FESOM3_EOS:-linear}
 export FESOM3_EOS_ALPHA=${FESOM3_EOS_ALPHA:-2.5e-4}
 export FESOM3_EOS_BETA=${FESOM3_EOS_BETA:-0}
@@ -78,6 +83,7 @@ export FESOM3_CD=${FESOM3_CD:-0.001}
 export FESOM3_VISC_GAMMA0=${FESOM3_VISC_GAMMA0:-0.003}
 export FESOM3_VISC_GAMMA1=${FESOM3_VISC_GAMMA1:-0.1}
 export FESOM3_VISC_GAMMA2=${FESOM3_VISC_GAMMA2:-0.285}
+export FESOM3_VISC_CAP=${FESOM3_VISC_CAP:-0.0078125}         # 1/128; driver default 0 (off)
 export FESOM3_MIX_PP=${FESOM3_MIX_PP:-0.01}
 export FESOM3_A_VER=${FESOM3_A_VER:-1e-4}
 export FESOM3_K_VER=${FESOM3_K_VER:-1e-5}

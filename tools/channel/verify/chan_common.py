@@ -22,6 +22,9 @@
   read_field: record count and times against expected_times, non-finite values at wet points, values
   at dry points (the dry mask comes from the mesh files nlvls.out / elem2d.out, not from the data).
 - segment_config(run, out_dir): the run_config of the launch that wrote an output folder.
+- last_launch_config(run): the run_config of the newest launch (run_config_r<tag>.txt with the latest
+  tag, else run_config.txt). A resumed launch counts its steps from 0 again, so the last step of
+  run.log is compared with this launch's time.nsteps, not with the cold start's.
 - segment_start_abs(cfg): absolute time of a launch start.
 - config_diff(ca, cb, allowed): run_config keys that differ (own folder paths normalised; run.cwd and
   grid.cyclic_source, which describe the launch rather than the model, are never compared).
@@ -288,6 +291,13 @@ def segment_config(run, out_dir):
     """the run_config of the launch that wrote out_dir: <base>_r<tag> -> run_config_r<tag>.txt"""
     m = re.search(r'_r(\d{4}\.\d{3}\.\d{5})$', os.path.basename(os.path.normpath(out_dir)))
     return read_config(run, f'run_config_r{m.group(1)}.txt' if m else 'run_config.txt')
+
+
+def last_launch_config(run):
+    """the run_config of the newest launch: run_config_r<tag>.txt with the latest tag, else run_config.txt"""
+    tags = sorted(m.group(1) for f in os.listdir(run)
+                  for m in [re.fullmatch(r'run_config_r(\d{4}\.\d{3}\.\d{5})\.txt', f)] if m)
+    return read_config(run, f'run_config_r{tags[-1]}.txt' if tags else 'run_config.txt')
 
 
 def segment_start_abs(cfg):
