@@ -33,7 +33,7 @@
 # The Slurm log goes to runs/f3c_<jobid>.log and is copied to <run>/ at the end.
 set -u
 P=/work/ab0995/a270126/projects/fesom3
-export TMPDIR=/work/ab0995/a270126/tmp
+export TMPDIR=/scratch/a/a270126/tmp; mkdir -p "$TMPDIR"
 [ $# -ge 3 ] || { echo "usage: sbatch run_channel.sbatch <experiment> <mesh_dir> <momadv 1|2> [np]"; exit 2; }
 EXP=$1; MESH=$(readlink -f "$2"); MOMADV=$3; NP=${4:-128}
 # the build to run: default = the build of the current cd-driver tree (update this line whenever a

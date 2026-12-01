@@ -140,7 +140,7 @@ edge and level files into `<meshdir>`. It exits 0 also on errors: success = `Tot
 an earlier NP of the same mesh (newer) are reused, as `fesom_ini` does.
 
 `partition.sbatch` (job name `f3p`, partition `shared`, 1 CPU, 8 GB, 1 h, account ab0995,
-`TMPDIR=/work/ab0995/a270126/tmp`) reads a plan file, one partition per line,
+`TMPDIR=/scratch/a/a270126/tmp`) reads a plan file, one partition per line,
 `<meshdir> <NP> <cyclic_deg> [check options]`, and runs `partition.sh` and then
 `check_channel_mesh.py <meshdir> --cyclic-deg <L> --dist <NP> [options]` for each line.
 

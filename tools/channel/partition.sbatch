@@ -17,7 +17,7 @@
 # The job continues after a failed line and exits 1 if any line failed; the last log line is
 # "partition.sbatch: <n> lines, <k> failed".
 set -u
-export TMPDIR=/work/ab0995/a270126/tmp
+export TMPDIR=/scratch/a/a270126/tmp; mkdir -p "$TMPDIR"
 [ $# -eq 1 ] && [ -f "$1" ] || { echo "usage: sbatch -o <log> partition.sbatch <plan file>"; exit 2; }
 plan=$(readlink -f "$1")
 # sbatch runs a spooled copy of this script: find the tools folder from the job's command
