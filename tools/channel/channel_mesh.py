@@ -1,5 +1,5 @@
 """Shared helpers of the channel tools (numpy only): mesh files, periodic wrap, Mercator rows,
-the vertical grid of the channel dwarf.
+the vertical grid of the channel toy setup.
 
 Mesh directory (FESOM3 format, ids 1-based, ASCII):
   nod2d.out  : nod2D, then  id lon lat flag   (degrees; flag 1 = wall node)
@@ -21,7 +21,7 @@ R_EARTH = 6367500.0             # FESOM r_earth (m), src/params/mod_constants.F9
 DERIVED = ('edges.out', 'edge_tri.out', 'edgenum.out', 'nlvls.out', 'elvls.out',
            'elvls_raw.out')
 
-# Vertical grid of the channel dwarf: 24 layers, geometric thickness from
+# Vertical grid of the channel toy setup: 24 layers, geometric thickness from
 # DZ_TOP at the surface, summing to H_BOTTOM.
 N_LAYERS = 24
 DZ_TOP = 10.0

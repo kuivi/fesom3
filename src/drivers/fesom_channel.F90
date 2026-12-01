@@ -1,5 +1,5 @@
 program fesom_channel
-    ! IDEALISED BAROCLINIC CHANNEL ("channel dwarf"): the Danilov and Wang (2015, Ocean Modelling
+    ! IDEALISED BAROCLINIC CHANNEL (a toy setup): the Danilov and Wang (2015, Ocean Modelling
     ! 93, 75-83; DW15) zonally re-entrant channel, unforced and ice-free, on any periodic channel
     ! mesh (uniform reference meshes and meshom's transition meshes). Agent guide:
     ! docs/agents/channel.md. Base: fesom_conserve (MPI, zero fluxes, step_oce loop) plus the

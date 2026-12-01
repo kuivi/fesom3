@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write aux3d.out of the channel dwarf into a mesh folder that holds nod2d.out.
+"""Write aux3d.out of the channel toy setup into a mesh folder that holds nod2d.out.
 
 Vertical grid: 25 levels = 24 layers, layer thickness growing
 geometrically from 10 m at the surface, summing to exactly 1600 m (level depths rounded to
@@ -46,7 +46,7 @@ def main():
     text = ['%d' % len(zbar)] + ['%.2f' % z for z in zbar] + ['%.2f' % zbar[-1]] * n2d
     text = '\n'.join(text) + '\n'
 
-    head = ['# zbar of the channel dwarf: %d levels, %d layers, geometric from %.0f m '
+    head = ['# zbar of the channel toy setup: %d levels, %d layers, geometric from %.0f m '
             '(ratio r = %.10f), bottom %.2f m' % (len(zbar), len(dz), cm.DZ_TOP, r, -zbar[-1]),
             '# level  zbar(m)  thickness of the layer above (m)']
     rows = ['%5d  %9.2f  %8.2f' % (1, zbar[0], 0.0)]

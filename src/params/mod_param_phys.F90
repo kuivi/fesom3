@@ -18,7 +18,7 @@ module mod_param_phys
     ! --- equation of state / general ---
     integer       :: state_equation = 1            ! oce_modules.F90:21 (1=full EOS, 0=linear)
 
-    ! --- linear equation of state (FESOM_F; the channel dwarf) ---
+    ! --- linear equation of state (FESOM_F; the channel toy setup) ---
     ! eos_linear = .true. replaces the Jackett-McDougall EOS in every place oce_pressure_bv uses
     ! it (density_m_rho0 and the local rho of the hydrostatic integral, N^2 two-point and
     ! spline, KPP dbsfc, sw_alpha_beta / sw_alpha_beta_point):

@@ -1,4 +1,4 @@
-# tools/channel: meshes and partitions for the channel dwarf
+# tools/channel: meshes and partitions for the channel toy setup
 
 Python (numpy only) and shell tools that make, check and partition the meshes of the idealised
 baroclinic channel (Danilov and Wang 2015 setup): a zonally periodic channel between two walls near 30 N and 45 N, 1600 m deep and flat.
@@ -43,7 +43,7 @@ make_channel_mesh.py --dlon D [--lat-s 30] [--lat-n 45] [--anchor-lat A] [--cycl
 - Predicted counts for nx columns and ny rows (an annulus, V - E + F = 0): nodes `nx*ny`,
   elements `nx*(ny-1)`, edges `nx*(2*ny-1)` of which `2*nx` on the walls.
 
-**The uniform meshes of the dwarf are anchored on meshom's walls** (2026-11-30): `--anchor-lat 29.9151593474 --lat-s 29.9151593474 --lat-n 44.9122610802`. Their
+**The uniform meshes of the toy setup are anchored on meshom's walls** (2026-11-30): `--anchor-lat 29.9151593474 --lat-s 29.9151593474 --lat-n 44.9122610802`. Their
 walls are 29.9151593474 N / 44.9122610802 N, the ORCA025 F rows of meshom's channel meshes, so
 walls and channel width are identical in the uniform references (E0) and the meshom meshes (E1),
 and `uni_q4` is meshom's coarse parent grid (every coarse node of `ch40_merid_off` west of the
@@ -147,7 +147,7 @@ an earlier NP of the same mesh (newer) are reused, as `fesom_ini` does.
 The model needs the same geometry: the channel driver must read the mesh with
 `read_mesh(..., 0, 0, 0, L, force_rotation=.false.)` and the same L as `fesom_ini`.
 
-## Commands used for the dwarf's meshes (2026-11-30)
+## Commands used for the toy setup's meshes (2026-11-30)
 
 ```bash
 module load python3

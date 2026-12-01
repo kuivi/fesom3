@@ -1,4 +1,4 @@
-"""Diagnostics of the channel-dwarf runs: the library behind analyse_run.py,
+"""Diagnostics of the channel toy-setup runs: the library behind analyse_run.py,
 noise_baseline.py and compare_runs.py.
 
 Inputs of a run folder (written by src/drivers/fesom_channel.F90, docs/agents/channel.md):

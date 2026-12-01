@@ -31,7 +31,7 @@ module oce_pressure_bv
     ! v1-dropped and UNGATED on pi (nzmin==1, full cells) — transcribed faithfully
     ! for the M2.11 cavity re-gate.
     !
-    ! LINEAR EOS (eos_linear, mod_param_phys; FESOM_F, the channel dwarf): the one dispatch
+    ! LINEAR EOS (eos_linear, mod_param_phys; FESOM_F, the channel toy setup): the one dispatch
     ! for every EOS use in this module. pressure_bv takes rho - density_0 =
     ! eos_linear_rho(T, S) for the local rho of the hydrostatic integral and density_m_rho0
     ! (both minus density_ref, as on the JM path), for the two-point N^2 and for dbsfc;

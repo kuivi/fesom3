@@ -9,7 +9,7 @@
 #SBATCH --time=08:00:00
 #SBATCH --output=/work/ab0995/a270126/projects/fesom3/runs/f3c_%j.log
 #
-# One channel-dwarf run (driver fesom_channel; agent guide docs/agents/channel.md) on one node.
+# One run of the channel toy setup (driver fesom_channel; agent guide docs/agents/channel.md) on one node.
 #
 #   sbatch [--time=HH:MM:SS] tools/channel/run_channel.sbatch <experiment> <mesh_dir> <momadv 1|2> [np]
 #

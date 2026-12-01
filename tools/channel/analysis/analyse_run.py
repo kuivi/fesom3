@@ -337,7 +337,7 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
                        f'git {s["cfg"].get("run.git", "?")} {s["config_file"]}' for s in segs)
     gits = sorted(set(s['cfg'].get('run.git', 'unknown') for s in segs))
     attrs = dict(
-        title=f'channel-dwarf diagnostics of {os.path.basename(run_dir)}',
+        title=f'channel toy-setup diagnostics of {os.path.basename(run_dir)}',
         run_dir=run_dir, run_git=', '.join(gits), segments=segtxt,
         window_years=f'{y0}-{y1}', window_start=f'{y0:04d}.001.00000', window_end=ca.cc.clock_tag(y1 * ca.YEAR),
         window_days_covered=float(window['covered']),
