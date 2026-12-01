@@ -135,6 +135,27 @@ def ref_points(refs, tag):
     return out
 
 
+def ref_curve(d, refs, tag, dim):
+    """(the uniform-run reference of noise_local at mid-depth per bin along dim, its kind) for run d:
+    'same strips' = the same bins of the --ref runs of d's scheme analysed over the same strips (equal
+    regions_def), as a power law in h bin by bin between them; else 'plateau' = the power law through the
+    (h_fine, fine plateau) points of the --ref runs of d's scheme; (None, None) without such a ref"""
+    sfx = '' if dim == 'lon' else '_lat'
+    x, h = d[dim].values, d[f'h_km{sfx}'].values
+    same = [r for r in refs if momadv(r) == momadv(d) and r.attrs.get('regions_def') == d.attrs.get('regions_def')
+            and r[dim].shape == x.shape and np.allclose(r[dim].values, x)]
+    if same:
+        hr = [r[f'h_km{sfx}'].values for r in same]
+        nr = [r[f'noise_local_{tag}{sfx}'].values[mid(r)] for r in same]
+        cur = np.array([ca.reference_expectation(h[b:b + 1], [(a[b], n[b]) for a, n in zip(hr, nr)])[0]
+                        for b in range(x.size)])
+        return cur, 'same strips'
+    pts = ref_points(refs, tag).get(momadv(d))
+    if pts:
+        return ca.reference_expectation(h, pts), 'plateau'
+    return None, None
+
+
 def fig_noise(path, dss, labels, tag, desc, dim='lon', refs=()):
     """at mid-depth: the fine-part normalisation (top); noise_local with the run's own plateau expectation
     (dotted) and the reference of uniform runs of the same scheme (dash-dot, with --ref) (middle);
@@ -145,7 +166,6 @@ def fig_noise(path, dss, labels, tag, desc, dim='lon', refs=()):
     fig, axs = plt.subplots(3, 1, figsize=(10, 8.4), sharex=True)
     for ax in axs:
         shade(ax, dss, dim)
-    rp = ref_points(refs, tag)
     for i, (d, lab) in enumerate(zip(dss, labels)):
         v = f'noise_{tag}{sfx}'
         if v not in d:
@@ -157,16 +177,19 @@ def fig_noise(path, dss, labels, tag, desc, dim='lon', refs=()):
         axs[0].plot(x, d[v].values[k], lw=1.5, label=f'{lab} ({dep:g} m)', **style(i))
         axs[1].plot(x, d[f'noise_local_{tag}{sfx}'].values[k], lw=1.5, label=lab, **style(i))
         axs[1].plot(x, d[f'noise_expect_{tag}{sfx}'].values[k], lw=1.0, color=c, ls=':', label=f'{lab}: own plateaus')
-        if momadv(d) in rp:
-            axs[1].plot(x, ca.reference_expectation(d[f'h_km{sfx}'].values, rp[momadv(d)]), lw=1.0, color=c,
-                        ls='-.', label=f'{lab}: uniform runs, same scheme')
+        cur, kind = ref_curve(d, refs, tag, dim)
+        if cur is not None:
+            axs[1].plot(x, cur, lw=1.0, color=c, ls='-.', label=f'{lab}: uniform runs, same scheme ({kind})')
         axs[2].plot(x, d[f'noise_excess_{tag}{sfx}'].values[k], lw=1.5, label=lab, **style(i))
+        axs[2].plot(x, d[f'noise_excess_geom_{tag}{sfx}'].values[k], lw=0.9, color=c, ls=':',
+                    label=f'{lab}: above the stencil geometry')
     axs[2].axhline(1.0, color=ps.TEXT2, lw=0.8)
     axs[0].set_title(f'grid-scale noise of {desc} at mid-depth: residual RMS / field RMS in the fine part',
                      loc='left')
     axs[1].set_title('residual RMS / field RMS in the same bin; dotted: expectation from the run\'s fine and coarse '
                      'plateaus (power law in h)', loc='left')
-    axs[2].set_title('excess over the own expectation (1 = no transition effect)', loc='left')
+    axs[2].set_title('excess over the own expectation (1 = no transition effect); dotted: above the stencil geometry',
+                     loc='left')
     for ax in axs[:2]:
         ps.log_or_linear(ax, np.concatenate([ln.get_ydata() for ln in ax.get_lines()]))
     for ax in axs:
@@ -208,11 +231,29 @@ def fig_sections(path, dss, labels, var, title, diverging):
     plt.close(fig)
 
 
+NULL_LIMITS = {'wsnap': '[null tests 1.01-1.04]',
+               'wmean': '[no signal below ~1.6, ~2.6 at the band edges]',
+               'wstd': '[no signal below ~1.6, ~2.6 at the band edges]'}
+READING = [
+    '# reading (null tests on the uniform q4 runs measured over the merid and C1 strips):',
+    '#  - the robust reading of a transition: frames_max/uniform of wsnap against uniform runs of the same scheme over '
+    'the same strips (--ref analysed with --regions-from the transition mesh): 1.01-1.04 without a transition',
+    '#  - wmean / wstd excess: 1.4-1.6 in frame bins and 1.6-2.6 at the band edges without a transition; below ~1.6 '
+    '(~2.6 near the edges) no signal: only support for a clear wsnap excess and the maps',
+    '#  - C1 (frames along latitude; h_coarse / h_fine of a uniform run only 1.12): compare each frame bin with the same '
+    'bin of the uniform runs over the same strips (same strips), not with the own power law',
+    '#  - above_geometry: the same ratio with the run\'s stencil-geometry part (noise_geom) added in quadrature to the '
+    'reference; the own-expectation version is frames_max_excess_geom',
+]
+
+
 def noise_text(dss, labels, refs):
     lines = ['', '# grid-scale noise at mid-depth (noise_local = residual RMS / field RMS in the bin): fine and coarse '
-             'plateaus (medians), their h [km], the exponent p, the largest excess over the own expectation in the '
-             'frames and the band; with --ref: fine and coarse plateaus and the largest frame bin divided by the '
-             'uniform runs of the same scheme at the same h']
+             'plateaus (medians), their h [km], the exponent p (NaN with expect_flat = 1), the largest excess over the '
+             'own expectation in the frames and the band (also above the stencil geometry, _geom); with --ref: fine and '
+             'coarse plateaus divided by the uniform runs of the same scheme at the same h, and the largest frame bin '
+             'divided by the uniform reference (same strips: bin by bin; plateau: power law of their fine plateaus)']
+    lines += READING
     for tag in NOISE_TAGS:
         rp = ref_points(refs, tag)
         for d, lab in zip(dss, labels):
@@ -221,21 +262,24 @@ def noise_text(dss, labels, refs):
             row = f'noise_{tag:6s} {lab:>14s} ' + ' '.join(f'{k}={st[k]:.4g}' for k in st)
             pts = rp.get(momadv(d))
             if pts:
-                ax = d.attrs.get('noise_profile_axis', 'lon')
-                sfx = '_lat' if ax == 'lat' else ''
-                h, nl = d[f'h_km{sfx}'].values, d[f'noise_local_{tag}{sfx}'].values[mid(d)]
-                ref = ca.reference_expectation(h, pts)
                 for k in ('fine', 'coarse'):
                     hk = st[f'h_{k}_km']
                     if np.isfinite(hk):
                         row += f'  {k}/uniform {st[k] / ca.reference_expectation(np.array([hk]), pts)[0]:.3g}'
+            ax = d.attrs.get('noise_profile_axis', 'lon')
+            cur, kind = ref_curve(d, refs, tag, ax)
+            if cur is not None:
+                sfx = '_lat' if ax == 'lat' else ''
+                k = mid(d)
+                nl, geo = d[f'noise_local_{tag}{sfx}'].values[k], d[f'noise_geom_{tag}{sfx}'].values[k]
                 x = d[ax].values
                 inside = np.zeros(x.size, bool)
                 for a, b in parse_strips(d.attrs.get(f'strips_{ax}', '')):
                     inside |= (x >= a) & (x <= b)
                 if inside.any():
-                    row += f'  frames max/uniform {np.nanmax((nl / ref)[inside]):.3g}'
-            lines.append(row)
+                    row += (f'  frames_max/uniform {np.nanmax((nl / cur)[inside]):.3g} above_geometry '
+                            f'{np.nanmax((nl / np.sqrt(cur ** 2 + geo ** 2))[inside]):.3g} ({kind})')
+            lines.append(row + '  ' + NULL_LIMITS[tag])
     return lines
 
 

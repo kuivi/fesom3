@@ -227,15 +227,19 @@ python3 $T/analyse_run.py $P/runs/e0_q12_m1 --years 2-5 --outdir $P/analysis/e0
 #   --years counts absolute model years (the cold start begins year 1): --years 1 for a one-year run;
 #   --allow-partial-window for a shorter one (the covered days are recorded and noted);
 #   --no-snapshots / --snap-stride N / --no-maps; --fine-lon A B / --fine-lat A B override meta.txt;
-#   --regions-from MESH_DIR: fine / coarse parts and frames from another mesh's meta.txt;
+#   --regions-from MESH_DIR: fine / coarse parts and frames from another mesh's meta.txt (the mesh must have
+#     the run's walls, and its period when its regions are longitudes; latitude strips of a mesh with another
+#     period are accepted with a note);
 #   --allow-mixed-git: accept resumed launches built from another commit
-# a uniform reference run measured over the strips of a transition mesh (same latitudes as E1 C1):
-python3 $T/analyse_run.py $P/runs/e0_q12_m1 --years 2-5 --outdir $P/analysis/e0/c1regions \
-        --regions-from $P/meshes/ch385_zonal_off
+# the uniform reference runs measured over the strips of the transition mesh (here the merid frames):
+for r in e0_q12_m1 e0_q4_m1; do
+  python3 $T/analyse_run.py $P/runs/$r --years 2-5 --outdir $P/analysis/e0/merid --regions-from $P/meshes/ch40_merid_off
+done
 # several runs: refuses unless runs and analyses differ only as declared, then figures + summary.txt;
-# --ref: uniform runs (any scheme) as the reference noise of their scheme; --no-figures: summary only
+# --ref: uniform runs as the reference noise of their scheme (bin by bin when analysed over the same strips);
+# --no-figures: summary only
 python3 $T/compare_runs.py $P/analysis/e1/e1_off_m1_y2-5.nc $P/analysis/e1/e1_cen_m1_y2-5.nc \
-        --ref $P/analysis/e0/e0_q12_m1_y2-5.nc --ref $P/analysis/e0/e0_q4_m1_y2-5.nc \
+        --ref $P/analysis/e0/merid/e0_q12_m1_y2-5.nc --ref $P/analysis/e0/merid/e0_q4_m1_y2-5.nc \
         --labels off,centroid --outdir $P/analysis/e1/cmp_m1
 # the noise metric on analytic smooth fields of a mesh (no run needed) -> baseline_<mesh>.nc + table
 python3 $T/noise_baseline.py $P/meshes/uni_q12 $P/meshes/ch40_merid_off --outdir $P/analysis/baseline --plot
@@ -288,8 +292,9 @@ positive down):
 | `mean_u` | time-mean zonal velocity (the jet) |
 | `<q>_surf`, `<q>_mid` | the sections at the surface (layer 0 at 5 m; for w the level at 10 m: w at 0 m is the free-surface motion in linfs) and at mid-depth (the layer / level nearest half the bottom depth); the depth is in the attribute `depth` |
 | `noise_<f>`, `noise_rel_<f>`, `noise_local_<f>` (`nz`, `lon`), `*_lat` (`nz`, `lat`) | grid-scale noise of f = `wmean` (time-mean w), `wstd` (std(w)), `wsnap` (w in every snapshot of the window, RMS over time): residual r_i = f_i - (area-weighted mean of i's edge neighbours), RMS per bin, divided by the RMS of f in the fine part (`noise`), by the RMS of r there (`noise_rel`, 1 in the fine part), or by the RMS of f in the same bin (`noise_local`: the share of grid-scale content in the local field, comparable between meshes and runs). A divisor of 0 (e.g. w at the bottom level) gives a missing value, never a division |
-| `noise_expect_<f>`, `noise_excess_<f>` (and `*_lat`) | the expected `noise_local` without a transition effect: the power law n_f (h/h_f)^p through the run's own fine and coarse plateaus (medians over the fine / coarse bins, h = `h_km`), evaluated at each bin's h; on a mesh without frames the fine plateau. `noise_excess` = `noise_local` / `noise_expect` (1 = as expected) |
-| `noise_mid` (`noise_field`, `noise_stat`) | at mid-depth along the axis across the frames (`noise_profile_axis`: lat for the zonal mesh): `fine`, `coarse` (plateaus of `noise_local`), `h_fine_km`, `h_coarse_km`, `exponent` (p), `frames_max_excess` (largest `noise_excess` in a frame bin), `band_max_excess` |
+| `noise_expect_<f>`, `noise_excess_<f>` (and `*_lat`) | the expected `noise_local` without a transition effect: the power law n_f (h/h_f)^p through the run's own fine and coarse plateaus (medians over the fine / coarse bins, h = `h_km`), evaluated at each bin's h; on a mesh without frames the fine plateau; when the fine and coarse parts have nearly the same h (\|log(h_c/h_f)\| < 0.1: a uniform run measured over the strips of a transition mesh) the mean of the two plateaus, p = NaN (`expect_flat` = 1). `noise_excess` = `noise_local` / `noise_expect` (1 = as expected) |
+| `noise_geom_<f>`, `noise_excess_geom_<f>` (and `*_lat`) | the stencil-geometry part of the residual: an asymmetric neighbour stencil (the frames: centroid offset 0.10-0.14 grid steps) gives a smooth field a first-order residual -d . grad f (d = offset of the area-weighted neighbour centroid, grad f by least squares over the neighbour differences). `noise_geom` = its RMS / field RMS in the bin (0 on a symmetric stencil); `noise_excess_geom` = `noise_local` / sqrt(`noise_expect`^2 + `noise_geom`^2), the excess above plateaus and geometry. Checked on the meshom meshes with smooth analytic fields: frame excess 1.12-1.77 from the geometry alone, 1.01-1.04 above it (`analysis/w4c/geom_check.py`) |
+| `noise_mid` (`noise_field`, `noise_stat`) | at mid-depth along the axis across the frames (`noise_profile_axis`: lat for the zonal mesh): `fine`, `coarse` (plateaus of `noise_local`), `h_fine_km`, `h_coarse_km`, `exponent` (p), `expect_flat` (1: constant expectation, NaN: no coarse part), `frames_max_excess` (largest `noise_excess` in a frame bin), `band_max_excess`, and both above the stencil geometry (`*_geom`) |
 | `rms_resid_<f>`, `rms_field_fine_<f>`, `rms_resid_fine_<f>` | the dimensional parts of the noise ratios [m/s] |
 | `base_eddy_noise(_rel)`, `base_affx_steps`, `base_affy_steps`, `h_km` (and `*_lat`) | the mesh's analytic baseline (as `noise_baseline.py`, a mesh property, not a threshold): see below; `h_km` = mean distance to the edge neighbours |
 | `summary` (`quantity`, `region`) | area means over the band, the fine part, the coarse part and the frames with their margins (meshom meshes, or `--regions-from`) |
@@ -333,23 +338,45 @@ and relaxation widths, and, unless declared with `--vary <group>`, the window an
 (`eddy`) and `run_git` of every launch (`git`); and the cold-start run_configs differ only in
 `run.*`, `out.*`, `mesh.*`, `time.nsteps`, `time.run_length`, `grid.cyclic_source` and the `--vary`
 keys (`momadv` = `phys.momadv_opt`, `cyclic` = `grid.cyclic_deg` + `ic.pert_period_deg`, `dt`, `ale`,
-any key, or a prefix ending in `.`). `--ref` analyses (uniform meshes, the same check) give each
-scheme's reference: the power law through their (h, fine plateau of `noise_local`) points.
+any key, or a prefix ending in `.`). `--ref` analyses (uniform meshes, the same check except the
+regions) give each scheme's reference. Analysed over the same strips as the run (equal
+`regions_def`, same bins): each frame bin against the same bin of the references (`same strips`;
+with several references a power law in h bin by bin). Otherwise: the power law through their
+(h, fine plateau of `noise_local`) points (`plateau`); references at the same h are averaged.
 Figures (runs overlaid, transition frames shaded): `std_ssh`, `eke`, `std_T`, `std_w`, `std_zeta`
 (surface and mid-depth), `conversion` (R_ref, R_eddy, R_diff vertical integrals), `mean_u`,
 `resolution` (h and the analytic eddy baseline), `noise_<f>` (mid-depth: `noise`; `noise_local`
 with the own expectation dotted and the uniform-run reference dash-dot; `noise_excess`; `_lat`
 versions when a mesh has a zonal frame), sections `section_R_ref`, `section_std_w`, `section_eke`;
 `summary.txt` = the `summary` table of every run with the ratios to the first, and the `noise_mid`
-table (with `--ref`: plateaus and the largest frame bin divided by the uniform-run reference).
+table: with `--ref` the plateaus divided by the uniform runs at the same h, `frames_max/uniform`
+(largest frame bin over the reference) and `above_geometry` (the same with the run's `noise_geom`
+added to the reference in quadrature), and on every row the null-test limit of its field.
 
 **Reading the noise numbers.** Time means smooth transient grid-scale patterns away: `noise_wsnap`
 (snapshots) is the sensitive one. V5 (uni_q12, year 1): at 795 m `noise_wsnap` = 0.45 with vinv,
 0.055 with the flux form, from packets of short w stripes in the vinv run
 (`/work/ab0995/a270126/projects/fesom3/analysis/v5/zoom_w_last_snapshot.png`); E0 uni_q4 (years 2-5):
-0.15 vinv, 0.20 flux, no stripes. For a transition run: `noise_mid` `frames_max_excess` (1 = the
-frame behaves like the interpolation between its own plateaus) and, with `--ref`, the plateaus
-against uniform runs of the same scheme.
+0.15 vinv, 0.20 flux, no stripes.
+
+**Reading a transition (null tests on e0_q4 over the merid and C1 strips).**
+- The robust reading is `wsnap` against the uniform runs of the same scheme over the same strips
+  (`--ref` analysed with `--regions-from` the transition mesh), above the stencil geometry
+  (`above_geometry`). Without a transition: 1.01-1.04 (own expectation and plateau reference, 4-year
+  windows). Bin by bin over the same strips the scatter is larger: 0.96-1.08, and 1.18 for the
+  drifting vinv run (2-year windows: years 2-3 against 4-5).
+- The geometry matters for a clean run: the frame stencil adds 0.023-0.033 to a flux-form q12
+  `noise_local` of 0.056 (V5), a frame excess of 1.08-1.16 with no transition effect. Read
+  `above_geometry` / `frames_max_excess_geom`, not the raw excess.
+- `wmean` / `wstd`: 1.4-1.6 in frame bins and 1.6-2.6 at the band edges with no transition. Below
+  ~1.6 (~2.6 next to the relaxation zones) they are no signal; use them only to support a clear
+  `wsnap` excess and the maps.
+- C1: the frames lie along latitude, and a uniform run has h_coarse / h_fine of only 1.12 there.
+  Compare each frame bin with the same bin of a uniform run of the same scheme over the same strips
+  (`same strips`), not with the own power law. ch385_zonal_off has a period of 38.5 deg, the uniform
+  E0 runs 40 deg: `--regions-from` accepts its latitude strips with a note, and `compare_runs.py`
+  needs `--vary cyclic` for those references.
+- `compare_runs.py` prints these limits next to the numbers.
 
 **Cost.** One q12 year (110k nodes, 73 snapshots): ~25 s and 1.2 GB on a login node; the snapshot
 loop dominates and grows with the window (`--snap-stride` thins it). A 5-year run on a 170k-node mesh

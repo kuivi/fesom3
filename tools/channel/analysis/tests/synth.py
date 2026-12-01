@@ -91,6 +91,23 @@ def write_array(store, name, data, dims, attrs=None, fill=None, time_chunks=Fals
         a.tofile(os.path.join(p, '.'.join(['0'] * max(1, a.ndim))))
 
 
+def write_mesh_files(mesh_dir, m, period=None, wall_shift=0.0, meta=None):
+    """nod2d.out (wall rows flagged 1, shifted by wall_shift deg) and ini_1/namelist.config with the
+    cyclic length (default the run's period) in mesh_dir: what a regions mesh must provide"""
+    os.makedirs(os.path.join(mesh_dir, 'ini_1'), exist_ok=True)
+    wall = np.isclose(m.lat, LAT_S) | np.isclose(m.lat, LAT_N)
+    lat = np.where(wall, m.lat + wall_shift, m.lat)
+    with open(os.path.join(mesh_dir, 'nod2d.out'), 'w') as f:
+        f.write(f'{m.n}\n')
+        for i in range(m.n):
+            f.write(f'{i + 1} {m.lon[i]:.15f} {lat[i]:.15f} {int(wall[i])}\n')
+    with open(os.path.join(mesh_dir, 'ini_1', 'namelist.config'), 'w') as f:
+        f.write(f'&geometry\ncyclic_length = {L if period is None else period}\n/\n')
+    if meta is not None:
+        with open(os.path.join(mesh_dir, 'meta.txt'), 'w') as f:
+            f.write(meta)
+
+
 def write_diag(run, m):
     st = os.path.join(run, 'fesom.mesh.diag.zarr')
     os.makedirs(st)

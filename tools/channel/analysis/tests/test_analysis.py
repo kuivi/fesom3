@@ -142,6 +142,30 @@ def test_lat_bins_partial_last_bin():
     assert list(b.index(np.array([29.9151593474, 44.9122610802, 29.0]))) == [0, -1, -1]
 
 
+META_MERID_SYNTH = 'name: msyn\nfine box (fine): 1.500 - 2.500 E\nframes (x): 0.750 - 1.500 E and 2.500 - 3.250 E\n'
+
+
+def test_regions_from_checks_walls_and_period(synth_run, tmp_path):
+    """--regions-from: the regions mesh must have the run's walls; its period must be the run's when the
+    regions are longitudes (latitude strips do not depend on the period: accepted with a note)"""
+    run, m, _ = synth_run
+    opts = ('--fine-margin', '0.05', '--no-snapshots')
+
+    def go(name, **kw):
+        d = tmp_path / name
+        synth.write_mesh_files(str(d), m, **kw)
+        return _run_analysis(run, str(tmp_path / 'out'), '2-5', ('--regions-from', str(d)) + opts, name=name)
+    rc, fn = go('zon_period', period=3.5, meta=ZONAL_SYNTH)
+    assert rc == 0 and 'period' in _load(fn).attrs['notes']
+    assert go('zon_walls', wall_shift=0.01, meta=ZONAL_SYNTH)[0] == 1
+    assert go('mer_period', period=3.5, meta=META_MERID_SYNTH)[0] == 1
+    assert go('mer_same', meta=META_MERID_SYNTH)[0] == 0
+    d = tmp_path / 'meta_only'
+    d.mkdir()
+    (d / 'meta.txt').write_text(ZONAL_SYNTH)
+    assert _run_analysis(run, str(tmp_path / 'out'), '2-5', ('--regions-from', str(d)) + opts, name='mo')[0] == 1
+
+
 def test_bins_put_points_on_an_edge_into_the_bin_east_of_it():
     """nodes exactly on a 0.25-deg edge, stored with a +-1e-14 roundoff (uni_q4: every node), must not
     change bins by roundoff"""
@@ -277,6 +301,23 @@ def test_plateau_expectation_follows_the_local_resolution():
     np.testing.assert_allclose(e3['excess'], u / 0.10)
 
 
+def test_plateau_expectation_with_equal_resolution_is_constant():
+    """fine and coarse parts of (nearly) the same h (a uniform run measured over the strips of a
+    transition mesh): no power law, the expectation is the mean of the two plateaus"""
+    h = np.full(8, 22.09)
+    h[5:] *= 1 + 1e-13
+    fine, coarse = np.arange(8) < 3, np.arange(8) >= 5
+    n = np.array([[0.148, 0.150, 0.146, 0.20, 0.16, 0.147, 0.146, 0.145]])
+    e = ca.plateau_expectation(n, h, fine, coarse)
+    want = 0.5 * (0.148 + 0.146)
+    np.testing.assert_allclose(e['expect'], want, rtol=1e-12)
+    assert np.isnan(e['exponent'][0]) and e['flat']
+    np.testing.assert_allclose(e['excess'][0, 3], 0.20 / want, rtol=1e-12)
+    assert ca.plateau_expectation(n, np.where(coarse, 22.09 * 1.05, 22.09), fine, coarse)['flat']   # |log| 0.049
+    e3 = ca.plateau_expectation(n, np.where(coarse, 22.09 * 1.2, 22.09), fine, coarse)              # |log| 0.18
+    assert not e3['flat'] and np.isfinite(e3['exponent'][0])
+
+
 def test_bin_classes_mixed_bins_are_frame_bins():
     idx = np.array([0, 0, 1, 1, 2, 2, 3, -1])
     fine = np.array([1, 1, 1, 0, 0, 0, 0, 1], bool)
@@ -289,6 +330,22 @@ def test_bin_classes_mixed_bins_are_frame_bins():
     assert not cb.any() and xb.tolist() == [False, True, True, True, False]
 
 
+def test_first_order_part_of_the_residual():
+    """geom_i = -d_i . grad f_i (d: area-weighted neighbour-centroid offset, grad: least squares over the
+    neighbour differences, local metric): equal to the residual for an affine field on an asymmetric
+    stencil, 0 for a constant"""
+    m = synth.mesh_object()                                            # unequal rows, jittered columns
+    W = ca.neighbour_weights(m.edges, m.nod_area, m.n)
+    G = ca.first_order_operator(W, m.lon, m.lat, synth.L)
+    f = ca.R_EARTH * np.radians(m.lat)                                 # affine in the local metric
+    r = ca.residual(W, f[None])[0]
+    assert np.max(np.abs(r)) > 1.0
+    np.testing.assert_allclose(G @ f, r, rtol=1e-9, atol=1e-9 * np.max(np.abs(r)))
+    np.testing.assert_allclose(G @ np.full(m.n, 3.0), 0.0, atol=1e-12)
+    rnd = np.random.default_rng(0).normal(size=(2, m.n))
+    np.testing.assert_allclose((G @ rnd.T).T, own_geom(rnd, m), rtol=1e-9, atol=1e-12)
+
+
 def test_reference_expectation_through_uniform_runs():
     ref = [(22.0, 0.20), (7.335, 0.055)]                               # (h km, plateau) of q4 and q12 runs
     p = np.log(0.20 / 0.055) / np.log(22.0 / 7.335)
@@ -299,6 +356,12 @@ def test_reference_expectation_through_uniform_runs():
     three = [(5.0, 0.03), (10.0, 0.05), (20.0, 0.2)]                    # piecewise between neighbours
     np.testing.assert_allclose(ca.reference_expectation(np.array([7.0710678118654755, 14.142135623730951]), three),
                                [np.sqrt(0.03 * 0.05), np.sqrt(0.05 * 0.2)], rtol=1e-12)
+    same = [(22.0, 0.20), (22.0, 0.24), (7.335, 0.055)]                # two runs at one h: their mean
+    np.testing.assert_allclose(ca.reference_expectation(h, same),
+                               ca.reference_expectation(h, [(22.0, 0.22), (7.335, 0.055)]), rtol=1e-12)
+    np.testing.assert_allclose(ca.reference_expectation(h, [(22.0, 0.20), (22.0 * (1 + 1e-12), 0.24)]), 0.22)
+    np.testing.assert_allclose(ca.reference_expectation(h, [(22.0, 0.20), (7.335, np.nan)]), 0.20)  # NaN dropped
+    assert np.all(np.isnan(ca.reference_expectation(h, [])))
 
 
 # ------------------------------------------------------------------------- meta, masks, configs
@@ -434,6 +497,29 @@ def own_noise(f2, r2, a, sel, fine, binid, nb):
                 noise_rel=own_ratio(rb, rf[..., None]), noise_local=own_ratio(rb, np.sqrt(own_prof(f2, a, sel, binid, nb))))
 
 
+def own_geom(f, m):
+    """-d_i . grad f_i node by node: d = sum_j w_ij e_ij, grad from the weighted least-squares fit
+    f_j - f_i = e_ij . grad (w_ij = area_j / sum of the neighbour areas, e_ij in metres)"""
+    f = np.asarray(f, dtype=np.float64)
+    nbr = [[] for _ in range(m.n)]
+    for i, j in m.edges:
+        nbr[i].append(j)
+        nbr[j].append(i)
+    out = np.zeros(f.shape)
+    for i in range(m.n):
+        j = np.array(nbr[i])
+        w = m.nod_area[j] / m.nod_area[j].sum()
+        dlon = np.radians(np.mod(m.lon[j] - m.lon[i] + 0.5 * synth.L, synth.L) - 0.5 * synth.L)
+        e = np.stack([ca.R_EARTH * np.cos(np.radians(0.5 * (m.lat[i] + m.lat[j]))) * dlon,
+                      ca.R_EARTH * np.radians(m.lat[j] - m.lat[i])], 1)
+        M = np.einsum('k,ka,kb->ab', w, e, e)
+        d = w @ e
+        rhs = ((f[..., j] - f[..., i:i + 1]) * w) @ e                   # (..., 2)
+        grad = np.linalg.solve(M, rhs.reshape(-1, 2).T).T.reshape(rhs.shape)
+        out[..., i] = -(grad @ d)
+    return out
+
+
 def own_h(m):
     """area-weighted mean distance [m] to the edge neighbours"""
     a, b = m.edges[:, 0], m.edges[:, 1]
@@ -464,12 +550,15 @@ def own_affine(m, coord, period=None):
 
 
 def own_plateau(nl, fine_bins, coarse_bins, h):
-    """expected noise per bin: n_f (h/h_f)^p through the fine and coarse medians (n_f without coarse)"""
+    """expected noise per bin: n_f (h/h_f)^p through the fine and coarse medians (n_f without coarse;
+    the mean of the two medians when |log(h_c/h_f)| < 0.1)"""
     nf = np.nanmedian(nl[..., fine_bins], axis=-1)
     if not np.any(coarse_bins):
         return np.broadcast_to(nf[..., None], nl.shape)
     nc = np.nanmedian(nl[..., coarse_bins], axis=-1)
     hf, hc = np.nanmedian(h[fine_bins]), np.nanmedian(h[coarse_bins])
+    if abs(np.log(hc / hf)) < 0.1:
+        return np.broadcast_to(0.5 * (nf + nc)[..., None], nl.shape)
     p = np.log(nc / nf) / np.log(hc / hf)
     return nf[..., None] * (h / hf) ** p[..., None]
 
@@ -520,6 +609,8 @@ def test_end_to_end_synthetic_run(synth_run, synth_nc):
     fields = dict(wmean=(exp['wmean'] ** 2, own_residual(exp['wmean'], m.edges, a) ** 2),
                   wstd=(exp['std_w'] ** 2, own_residual(exp['std_w'], m.edges, a) ** 2),
                   wsnap=(np.mean([f * f for f in snaps], 0), np.mean([r * r for r in rs], 0)))
+    geoms = dict(wmean=own_geom(exp['wmean'], m) ** 2, wstd=own_geom(exp['std_w'], m) ** 2,
+                 wsnap=np.mean([own_geom(f, m) ** 2 for f in snaps], 0))
     hk = own_h(m) / 1e3
     for tag, (f2, r2) in fields.items():
         for sfx, bid, nb in (('', col, NB_LON), ('_lat', row, NB_LAT)):
@@ -530,6 +621,9 @@ def test_end_to_end_synthetic_run(synth_run, synth_nc):
             ex = own_plateau(o['noise_local'], fine_bins, np.zeros(nb, bool), own_prof(hk, a, band, bid, nb))
             check(f'noise_expect_{tag}{sfx}', ex)
             check(f'noise_excess_{tag}{sfx}', o['noise_local'] / ex)
+            geo = own_ratio(np.sqrt(own_prof(geoms[tag], a, band, bid, nb)), np.sqrt(own_prof(f2, a, band, bid, nb)))
+            check(f'noise_geom_{tag}{sfx}', geo)
+            check(f'noise_excess_geom_{tag}{sfx}', o['noise_local'] / np.sqrt(ex ** 2 + geo ** 2))
             if sfx == '':
                 for k in ('rms_resid', 'rms_field_fine', 'rms_resid_fine'):
                     check(f'{k}_{tag}', o[k])
@@ -540,6 +634,11 @@ def test_end_to_end_synthetic_run(synth_run, synth_nc):
         assert st['fine'] == pytest.approx(np.nanmedian(o['noise_local'][V_MID]), rel=1e-9)
         assert np.isnan(st['coarse']) and np.isnan(st['frames_max_excess']) and np.isnan(st['exponent'])
         assert st['band_max_excess'] == pytest.approx(np.nanmax(o['noise_local'][V_MID]) / st['fine'], rel=1e-9)
+        f2 = fields[tag][0]
+        geo = own_ratio(np.sqrt(own_prof(geoms[tag], a, band, col, NB_LON)), np.sqrt(own_prof(f2, a, band, col, NB_LON)))
+        eg = np.sqrt(st['fine'] ** 2 + geo[V_MID] ** 2)
+        assert st['band_max_excess_geom'] == pytest.approx(np.nanmax(o['noise_local'][V_MID] / eg), rel=1e-9)
+        assert np.isnan(st['frames_max_excess_geom']) and np.isnan(st['expect_flat'])      # no coarse part
         assert st['h_fine_km'] == pytest.approx(np.nanmedian(own_prof(hk, a, band, col, NB_LON)), rel=1e-9)
     checked.add('noise_mid')
     # the mesh baseline: analytic eddy fields (k = 1 wave in L = 4 deg), affine fields, h
@@ -584,8 +683,7 @@ def test_regions_from_another_mesh(synth_run, tmp_path):
     """a uniform run measured over the fine / coarse / frame strips of another mesh (meta.txt)"""
     run, m, _ = synth_run
     zdir = tmp_path / 'zmesh'
-    zdir.mkdir()
-    (zdir / 'meta.txt').write_text(ZONAL_SYNTH)
+    synth.write_mesh_files(str(zdir), m, meta=ZONAL_SYNTH)
     opts = ('--regions-from', str(zdir), '--fine-margin', '0.05', '--no-snapshots')
     rc, fn = _run_analysis(run, str(tmp_path / 'out'), '2-5', opts)
     assert rc == 0
@@ -614,6 +712,14 @@ def test_regions_from_another_mesh(synth_run, tmp_path):
     assert st['fine'] == pytest.approx(np.median(nl[fb]), rel=1e-9)
     assert st['coarse'] == pytest.approx(nl[cb][0], rel=1e-9)
     assert st['frames_max_excess'] == pytest.approx(np.max((nl / ex[2])[xb]), rel=1e-9)
+    hf, hc = np.median(hl[fb]), hl[cb][0]
+    assert st['expect_flat'] == (1.0 if abs(np.log(hc / hf)) < 0.1 else 0.0)
+    g2 = own_geom(exp['std_w'], m) ** 2
+    rows = own_rows(m.lat)
+    f2 = exp['std_w'] ** 2
+    geo = own_ratio(np.sqrt(own_prof(g2, a, band, rows, NB_LAT)), np.sqrt(own_prof(f2, a, band, rows, NB_LAT)))
+    np.testing.assert_allclose(ds['noise_geom_wstd_lat'].values, geo, rtol=1e-9, atol=1e-15)
+    assert st['frames_max_excess_geom'] == pytest.approx(np.max((nl / np.sqrt(ex[2] ** 2 + geo[2] ** 2))[xb]), rel=1e-9)
     assert ds.attrs['noise_profile_axis'] == 'lat'
     assert ds.attrs['regions_from'] == os.path.realpath(str(zdir)) and 'lat (31.5, 90.0)' in ds.attrs['regions_def']
     assert ds.attrs['strips_lat'] == '30.75 31.5'
@@ -792,6 +898,50 @@ def test_compare_runs_reference_runs(synth_nc, flux_nc, tmp_path):
     win = _variant(synth_nc, str(tmp_path / 'ref_win.nc'), dict(window_years='1-1', window_days_covered=365.0))
     assert compare_runs.main(args + ['--ref', win, '--no-figures']) == 1
     assert compare_runs.main(args + ['--ref', win, '--no-figures', '--vary', 'window']) == 0
+
+
+def _scaled_local(src, dst, factor):
+    """a copy of an analysis (another run folder) whose noise_local profiles are multiplied by factor"""
+    ds = _load(src)
+    for v in list(ds.data_vars):
+        if v.startswith('noise_local_'):
+            ds[v].values[...] *= factor
+    ds.attrs['run_dir'] = ds.attrs['run_dir'] + '_' + os.path.basename(dst)
+    ds.to_netcdf(dst)
+    return dst
+
+
+def test_compare_runs_reference_over_the_same_strips(synth_run, tmp_path):
+    """a reference analysed over the same strips: each frame bin is divided by the same bin of the
+    reference (with and without the stencil geometry); the null-test limits stand next to the numbers"""
+    import compare_runs
+    run, m, _ = synth_run
+    zdir = tmp_path / 'zmesh'
+    synth.write_mesh_files(str(zdir), m, meta=ZONAL_SYNTH)
+    rc, a = _run_analysis(run, str(tmp_path / 'ana'), '2-5', ('--regions-from', str(zdir), '--fine-margin', '0.05'),
+                          name='zon')
+    assert rc == 0
+    b = _variant(a, str(tmp_path / 'b.nc'), cfg={'phys.momadv_opt': '2'})
+    ref = _scaled_local(a, str(tmp_path / 'ref.nc'), 2.0)
+    out = tmp_path / 'cmp'
+    assert compare_runs.main([a, b, '--vary', 'momadv', '--labels', 'a,b', '--ref', ref, '--no-figures',
+                              '--outdir', str(out)]) == 0
+    ds = _load(a)
+    k = int(ds.attrs['level_mid_level'].split()[0])
+    xb = np.isin(np.arange(NB_LAT), [3, 5])                                      # frame bins (rows 30.9, 31.4)
+    lines = (out / 'summary.txt').read_text().splitlines()
+    for tag in ('wmean', 'wstd', 'wsnap'):
+        row = [ln for ln in lines if ln.split()[:2] == [f'noise_{tag}', 'a']][0]
+        w = row.split()
+        assert 'same strips' in row
+        assert float(w[w.index('frames_max/uniform') + 1]) == pytest.approx(0.5, rel=2e-3)
+        nl, geo = ds[f'noise_local_{tag}_lat'].values[k], ds[f'noise_geom_{tag}_lat'].values[k]
+        want = np.max((nl / np.sqrt((2 * nl) ** 2 + geo ** 2))[xb])
+        assert float(w[w.index('above_geometry') + 1]) == pytest.approx(want, rel=2e-3)
+        brow = [ln for ln in lines if ln.split()[:2] == [f'noise_{tag}', 'b']][0]
+        assert 'uniform' not in brow                                             # no reference of scheme 2
+        limit = '[null tests 1.01-1.04]' if tag == 'wsnap' else '[no signal below ~1.6, ~2.6 at the band edges]'
+        assert limit in row and limit in brow
 
 
 def test_compare_runs_free_keys_and_same_run(synth_nc, tmp_path):

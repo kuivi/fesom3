@@ -51,6 +51,8 @@ COMPARE_FREE_PREFIX = ('run.', 'out.', 'mesh.')
 COMPARE_FREE_KEYS = ('time.nsteps', 'time.run_length', 'grid.cyclic_source')
 EDGE_TOL = 1e-7             # [bin widths] a point this close to a bin edge counts as on it
 MASK_TOL = 1e-9             # [deg] slack of the fine / coarse region limits (stored coordinates: +-1e-14)
+FLAT_LOG_H = 0.1            # |log(h_coarse / h_fine)| below this: no power law in h (constant expectation)
+WALL_TOL = 1e-6             # [deg] walls of a --regions-from mesh vs the run's grid.lat_s / lat_n
 # shorthand names for compare_runs.py --vary
 VARY_ALIASES = {
     'momadv': ('phys.momadv_opt',),
@@ -385,9 +387,23 @@ def mesh_cyclic_deg(mesh_dir):
 
 def wall_latitudes(mesh):
     """median latitude of the wall-flagged nodes south / north of the middle (the driver's check)"""
-    f = mesh.flag == 1
-    mid = 0.5 * (mesh.lat.min() + mesh.lat.max())
-    s, n = mesh.lat[f & (mesh.lat < mid)], mesh.lat[f & (mesh.lat > mid)]
+    return _wall_lats(mesh.lat, mesh.flag)
+
+
+def mesh_walls(mesh_dir):
+    """wall latitudes (south, north) of a mesh folder, from nod2d.out as wall_latitudes"""
+    fn = os.path.join(mesh_dir, 'nod2d.out')
+    if not os.path.isfile(fn):
+        raise AnalysisError(f'{mesh_dir}: no nod2d.out (needed to check its walls)')
+    nod = _read_table(fn, 4, np.float64)
+    return _wall_lats(nod[:, 2], nod[:, 3].astype(np.int64))
+
+
+def _wall_lats(lat, flag):
+    f = np.asarray(flag) == 1
+    lat = np.asarray(lat, dtype=np.float64)
+    mid = 0.5 * (lat.min() + lat.max())
+    s, n = lat[f & (lat < mid)], lat[f & (lat > mid)]
     if s.size == 0 or n.size == 0:
         raise AnalysisError('no wall-flagged nodes on one side')
     return float(np.median(s)), float(np.median(n))
@@ -565,7 +581,38 @@ def neighbour_distance(W, lon, lat, period, r_earth=R_EARTH):
     return np.bincount(C.row, weights=C.data * dist, minlength=W.shape[0])
 
 
-def noise_profiles(f, W, weights, idx, nbins, fine):
+def first_order_operator(W, lon, lat, period, r_earth=R_EARTH):
+    """G (n x n, CSR): (G f)_i = -d_i . grad f_i, the first-order part of the residual f - W f that an
+    asymmetric neighbour stencil gives a smooth field. d_i = sum_j W_ij e_ij is the offset of the
+    area-weighted neighbour centroid, grad f_i the least-squares fit of f_j - f_i = e_ij . grad with the
+    weights W_ij (e_ij in metres, the local metric of neighbour_distance). Equal to the residual for an
+    affine field, 0 on a symmetric stencil; a node whose neighbours are collinear gets 0."""
+    C = W.tocoo()
+    i, j, w = C.row, C.col, C.data
+    n = W.shape[0]
+    lon, lat = np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64)
+    ex = r_earth * np.cos(np.radians(0.5 * (lat[i] + lat[j]))) * np.radians(wrap_diff(lon[j] - lon[i], period))
+    ey = r_earth * np.radians(lat[j] - lat[i])
+    sxx, sxy, syy = (np.bincount(i, weights=w * a * b, minlength=n) for a, b in ((ex, ex), (ex, ey), (ey, ey)))
+    dx, dy = np.bincount(i, weights=w * ex, minlength=n), np.bincount(i, weights=w * ey, minlength=n)
+    det = sxx * syy - sxy * sxy
+    ok = det > 1e-12 * sxx * syy
+    with np.errstate(invalid='ignore', divide='ignore'):
+        ax = np.where(ok, (syy * dx - sxy * dy) / det, 0.0)              # a = M^-1 d
+        ay = np.where(ok, (sxx * dy - sxy * dx) / det, 0.0)
+    c = w * (ax[i] * ex + ay[i] * ey)                                    # (G f)_i = -sum_j c_ij (f_j - f_i)
+    G = sp.diags(np.bincount(i, weights=c, minlength=n)) - sp.csr_matrix((c, (i, j)), shape=(n, n))
+    return G.tocsr()
+
+
+def apply_rows(A, f):
+    """A f along the last axis of f[..., n] (A sparse n x n)"""
+    f = np.asarray(f, dtype=np.float64)
+    f2 = f.reshape(-1, f.shape[-1])
+    return (A @ f2.T).T.reshape(f.shape)
+
+
+def noise_profiles(f, W, weights, idx, nbins, fine, G=None):
     """The grid-scale noise measure of a field f[(q,) nlev, n] (q: an optional leading axis of
     quadrature components, combined as the mean of their squares).
     Returns a dict of arrays (nlev, nbins) / (nlev,):
@@ -578,19 +625,28 @@ def noise_profiles(f, W, weights, idx, nbins, fine):
     if f.ndim == 2:
         f = f[None]
     r = residual(W, f)
-    return noise_from_squares(np.mean(r * r, axis=0), np.mean(f * f, axis=0), weights, idx, nbins, fine)
+    g2 = None
+    if G is not None:
+        g = apply_rows(G, f)
+        g2 = np.mean(g * g, axis=0)
+    return noise_from_squares(np.mean(r * r, axis=0), np.mean(f * f, axis=0), weights, idx, nbins, fine, g2)
 
 
-def noise_from_squares(r2, f2, weights, idx, nbins, fine):
+def noise_from_squares(r2, f2, weights, idx, nbins, fine, g2=None):
     """noise_profiles from the mean squares of the residual r2 and of the field f2 (nlev, n), e.g.
-    averaged over snapshots (the RMS over time)"""
+    averaged over snapshots (the RMS over time); with g2 (mean square of first_order_operator f) also
+    noise_geom = RMS of the stencil-geometry part / field RMS in the bin"""
     rms_resid = np.sqrt(bin_mean(r2, weights, idx, nbins))
     rms_field_fine = np.sqrt(region_mean(f2, weights, fine))
     rms_resid_fine = np.sqrt(region_mean(r2, weights, fine))
-    return dict(rms_resid=rms_resid, rms_field_fine=rms_field_fine, rms_resid_fine=rms_resid_fine,
-                noise=safe_ratio(rms_resid, rms_field_fine[:, None]),
-                noise_rel=safe_ratio(rms_resid, rms_resid_fine[:, None]),
-                noise_local=safe_ratio(rms_resid, np.sqrt(bin_mean(f2, weights, idx, nbins))))
+    rms_field_bin = np.sqrt(bin_mean(f2, weights, idx, nbins))
+    out = dict(rms_resid=rms_resid, rms_field_fine=rms_field_fine, rms_resid_fine=rms_resid_fine,
+               noise=safe_ratio(rms_resid, rms_field_fine[:, None]),
+               noise_rel=safe_ratio(rms_resid, rms_resid_fine[:, None]),
+               noise_local=safe_ratio(rms_resid, rms_field_bin))
+    if g2 is not None:
+        out['noise_geom'] = safe_ratio(np.sqrt(bin_mean(g2, weights, idx, nbins)), rms_field_bin)
+    return out
 
 
 def bin_classes(idx, nbins, fine, coarse):
@@ -609,13 +665,16 @@ def plateau_expectation(noise, h, fine_bins, coarse_bins):
     """The noise a bin would have without a transition effect, from the run's own plateaus: the
     power law n(h) = n_f (h / h_f)^p through the medians (h_f, n_f) over the fine bins and (h_c, n_c)
     over the coarse bins (per level), evaluated at each bin's mean neighbour distance h. Without a
-    coarse part (uniform mesh) the fine plateau n_f. noise (..., nbins), h (nbins,).
-    Returns dict(expect, excess = noise / expect, exponent p, n_fine, n_coarse, h_fine, h_coarse)."""
+    coarse part (uniform mesh) the fine plateau n_f. When |log(h_c / h_f)| < FLAT_LOG_H (a uniform run
+    measured over the strips of a transition mesh) p is undefined: the expectation is the mean of the two
+    plateaus, p = NaN, flat = True. noise (..., nbins), h (nbins,).
+    Returns dict(expect, excess = noise / expect, exponent p, n_fine, n_coarse, h_fine, h_coarse, flat)."""
     noise = np.asarray(noise, dtype=np.float64)
     h = np.asarray(h, dtype=np.float64)
     lead = noise.shape[:-1]
     nf = _nanmedian(noise[..., fine_bins])
     hf = _nanmedian(h[fine_bins])
+    flat = False
     if coarse_bins is None or not np.any(coarse_bins):
         nc = np.full(lead, np.nan)
         hc = np.nan
@@ -625,10 +684,15 @@ def plateau_expectation(noise, h, fine_bins, coarse_bins):
         nc = _nanmedian(noise[..., coarse_bins])
         hc = _nanmedian(h[coarse_bins])
         with np.errstate(invalid='ignore', divide='ignore'):
-            p = np.where((nf > 0) & (nc > 0) & (hc != hf), np.log(nc / nf) / np.log(hc / hf), np.nan)
-            expect = nf[..., None] * (h / hf) ** p[..., None]
+            flat = bool(hf > 0 and hc > 0 and abs(np.log(hc / hf)) < FLAT_LOG_H)
+            if flat:
+                p = np.full(lead, np.nan)
+                expect = np.broadcast_to(0.5 * (nf + nc)[..., None], noise.shape).copy()
+            else:
+                p = np.where((nf > 0) & (nc > 0), np.log(nc / nf) / np.log(hc / hf), np.nan)
+                expect = nf[..., None] * (h / hf) ** p[..., None]
     return dict(expect=expect, excess=safe_ratio(noise, expect), exponent=p, n_fine=nf, n_coarse=nc,
-                h_fine=hf, h_coarse=hc)
+                h_fine=hf, h_coarse=hc, flat=flat)
 
 
 def _nanmedian(x):
@@ -646,9 +710,20 @@ def _nanmedian(x):
 def reference_expectation(h, ref_points):
     """The noise uniform meshes of the same scheme give at resolution h: the power law through the
     reference points [(h_k, n_k)] (uniform runs: mean neighbour distance, fine plateau), piecewise
-    between neighbouring points and extended with the end segments; one point: a constant."""
-    pts = sorted((float(a), float(b)) for a, b in ref_points)
+    between neighbouring points and extended with the end segments; points that share an h (relative
+    1e-9) are averaged, non-finite or non-positive ones dropped; one point: a constant; none: NaN."""
     h = np.asarray(h, dtype=np.float64)
+    groups = []
+    for a, b in sorted((float(a), float(b)) for a, b in ref_points
+                       if np.isfinite(a) and np.isfinite(b) and a > 0 and b > 0):
+        if groups and a - groups[-1][0][0] <= 1e-9 * a:
+            groups[-1][0].append(a)
+            groups[-1][1].append(b)
+        else:
+            groups.append(([a], [b]))
+    pts = [(float(np.mean(x)), float(np.mean(y))) for x, y in groups]
+    if not pts:
+        return np.full(h.shape, np.nan)
     if len(pts) == 1:
         return np.full(h.shape, pts[0][1])
     hs = np.log([p[0] for p in pts])

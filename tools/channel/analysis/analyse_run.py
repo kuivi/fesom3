@@ -45,7 +45,8 @@ def _fmt_strips(strips):
 
 
 NOISE_FIELDS = ('wmean', 'wstd', 'wsnap')
-NOISE_STATS = ('fine', 'coarse', 'h_fine_km', 'h_coarse_km', 'exponent', 'frames_max_excess', 'band_max_excess')
+NOISE_STATS = ('fine', 'coarse', 'h_fine_km', 'h_coarse_km', 'exponent', 'expect_flat', 'frames_max_excess',
+               'band_max_excess', 'frames_max_excess_geom', 'band_max_excess_geom')
 
 
 def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_margin=1.0, snapshots=True,
@@ -78,6 +79,17 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         rmeta = ca.read_meta(regions_from)
         if rmeta['kind'] == 'unknown':
             raise ca.AnalysisError(f'--regions-from {regions_from}: no meta.txt that names a fine part')
+        ws, wn = ca.mesh_walls(regions_from)
+        if abs(ws - lat_s) > ca.WALL_TOL or abs(wn - lat_n) > ca.WALL_TOL:
+            raise ca.AnalysisError(f'--regions-from {regions_from}: walls {ws:.6f} / {wn:.6f} N, the run has '
+                                   f'{lat_s:.6f} / {lat_n:.6f} N')
+        pr = ca.mesh_cyclic_deg(regions_from)
+        if abs(pr - P) > 1e-9:
+            if rmeta['fine_lon'] is not None or rmeta['strips_lon']:
+                raise ca.AnalysisError(f'--regions-from {regions_from}: period {pr:g} deg, the run {P:g} deg, and '
+                                       f'its regions are longitudes')
+            notes.append(f'regions from a mesh with period {pr:g} deg (the run: {P:g} deg): only its latitude '
+                         f'strips are used')
     else:
         rmeta = meta
     lev = level_choice(mesh)
@@ -197,6 +209,7 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         raise ca.AnalysisError('the noise metric is implemented for a flat bottom only (all columns full)')
     W = ca.neighbour_weights(mesh.edges, mesh.nod_area, mesh.n)
     a = mesh.nod_area
+    G = ca.first_order_operator(W, mesh.lon, mesh.lat, P, r_earth)
     hkm = ca.neighbour_distance(W, mesh.lon, mesh.lat, P, r_earth) / 1e3
     h_prof = {'': ca.bin_mean(hkm, a, ilon, lb.n), '_lat': ca.bin_mean(hkm, a, ilat, latb.n)}
     noise_mid = np.full((len(NOISE_FIELDS), len(NOISE_STATS)), np.nan)
@@ -215,12 +228,22 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
             f'expected noise_local of {desc} from the fine and coarse plateaus, power law in h')
         put(f'noise_excess_{tag}{bins_tag}', ('nz', dim), e['excess'], '1',
             f'noise_local / noise_expect of {desc}: 1 = no transition effect')
+        put(f'noise_geom_{tag}{bins_tag}', ('nz', dim), p['noise_geom'], '1',
+            f'stencil-geometry part of the residual of {desc}: RMS of -d . grad f (d: neighbour-centroid offset) / '
+            f'field RMS in the bin; 0 on a symmetric stencil')
+        exg = ca.safe_ratio(p['noise_local'], np.sqrt(e['expect'] ** 2 + p['noise_geom'] ** 2))
+        put(f'noise_excess_geom_{tag}{bins_tag}', ('nz', dim), exg, '1',
+            f'noise_local / sqrt(noise_expect^2 + noise_geom^2) of {desc}: the excess above the plateaus and the '
+            f'stencil geometry')
         if (dim == 'lat') == (paxis == 'lat'):
-            ex = e['excess'][LM]
+            def top(x, sel):
+                return np.nanmax(x[sel]) if np.any(sel & np.isfinite(x)) else np.nan
+            band_bins = np.ones(xb.size, bool)
+            ex, eg = e['excess'][LM], exg[LM]
             st = dict(fine=e['n_fine'][LM], coarse=e['n_coarse'][LM], h_fine_km=e['h_fine'], h_coarse_km=e['h_coarse'],
-                      exponent=e['exponent'][LM],
-                      frames_max_excess=np.nanmax(ex[xb]) if np.any(xb & np.isfinite(ex)) else np.nan,
-                      band_max_excess=np.nanmax(ex) if np.any(np.isfinite(ex)) else np.nan)
+                      exponent=e['exponent'][LM], expect_flat=float(e['flat']) if cb.any() else np.nan,
+                      frames_max_excess=top(ex, xb), band_max_excess=top(ex, band_bins),
+                      frames_max_excess_geom=top(eg, xb), band_max_excess_geom=top(eg, band_bins))
             noise_mid[NOISE_FIELDS.index(tag)] = [st[k] for k in NOISE_STATS]
         if bins_tag == '':
             put(f'rms_resid_{tag}', ('nz', 'lon'), p['rms_resid'], 'm/s', f'residual RMS of {desc}')
@@ -229,7 +252,7 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
 
     for tag, f, desc in (('wmean', M['w'], 'time-mean w'), ('wstd', std_w, 'std(w)')):
         for btag, idx, nb in (('', ilon, lb.n), ('_lat', ilat, latb.n)):
-            put_noise(tag, ca.noise_profiles(f, W, a, idx, nb, fine), btag, desc)
+            put_noise(tag, ca.noise_profiles(f, W, a, idx, nb, fine, G), btag, desc)
 
     snap_info = dict(n=0, first='', last='')
     w_snap_mid = None
@@ -243,16 +266,19 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         else:
             s_r2 = np.zeros((nl, mesh.n))
             s_f2 = np.zeros((nl, mesh.n))
+            s_g2 = np.zeros((nl, mesh.n))
             for p, i, t in snaps:
                 f = ca.read_record(p, 'w', i)
                 if not np.all(np.isfinite(f)):
                     raise ca.AnalysisError(f'{p} record {i}: non-finite w')
                 r = ca.residual(W, f)
+                g = ca.apply_rows(G, f)
                 s_r2 += r * r
                 s_f2 += f * f
+                s_g2 += g * g
             ns = len(snaps)
             for btag, idx, nb in (('', ilon, lb.n), ('_lat', ilat, latb.n)):
-                put_noise('wsnap', ca.noise_from_squares(s_r2 / ns, s_f2 / ns, a, idx, nb, fine), btag,
+                put_noise('wsnap', ca.noise_from_squares(s_r2 / ns, s_f2 / ns, a, idx, nb, fine, s_g2 / ns), btag,
                           f'w in {ns} snapshots (RMS over time)')
             w_snap_mid = (ca.read_record(snaps[-1][0], 'w', snaps[-1][1])[LM], snaps[-1][2])
             snap_info = dict(n=ns, first=ca.cc.clock_tag(snaps[0][2]), last=ca.cc.clock_tag(snaps[-1][2]))
@@ -262,7 +288,9 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
     # ---- the mesh's own baseline (analytic smooth fields) ----------------------------------------
     put('noise_mid', ('noise_field', 'noise_stat'), noise_mid, 'mixed',
         f'noise_local at mid-depth ({dv[LM]:g} m) along {paxis}: medians over the fine / coarse bins, their h [km], '
-        f'the exponent p of the power law, the largest excess over the expectation in the frames and in the band')
+        f'the exponent p of the power law (NaN when expect_flat = 1: |log(h_coarse/h_fine)| < {ca.FLAT_LOG_H:g}, the '
+        f'expectation is then the mean of the two plateaus), the largest excess over the expectation in the frames '
+        f'and in the band, and the same above the stencil geometry (_geom)')
     b = ca.mesh_baseline(mesh, lat_s, lat_n, width, rmeta, lb, latb, fine_margin, eddy_wavelength, r_earth,
                          fine_lon, fine_lat)
     for btag, dim in (('', 'lon'), ('_lat', 'lat')):
