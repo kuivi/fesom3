@@ -58,7 +58,15 @@ module oce_dyn_visc
     use mod_halo,      only: exchange_elem
     implicit none
     private
-    public :: viscosity_filter
+    public :: viscosity_filter, visc_cap_c
+
+    ! Stability cap of the option-7 coefficient (set by fesom_channel from FESOM3_VISC_CAP; no
+    ! other driver sets it). When > 0, the per-edge coefficient
+    ! max(gamma0, gamma1*|du|, gamma2*|du|^2) [m/s] is limited to visc_cap_c*len/dt in both passes,
+    ! so the explicit (forward Euler) gamma2 term cannot overshoot: on a uniform quad patch the
+    ! checkerboard mode stays damped while coefficient*dt/len < 1/64. 0 (default) = off: the
+    ! original loops below run unchanged (bitwise FESOM2 v2.7.3).
+    real(kind=WP) :: visc_cap_c = 0.0_WP
 
 contains
 
@@ -98,7 +106,7 @@ contains
         real(kind=WP), intent(in)            :: dt
         type(t_partit), intent(in), optional :: partit
         !______________________________________________________________________
-        real(kind=WP) :: u1, v1, len, vi, viLapl
+        real(kind=WP) :: u1, v1, len, vi, viLapl, vcap
         integer       :: ed, el(2), nz, nzmin, nzmax, elem
         integer       :: nNodO, nNodL, nEdgeO, nEdgeL, nElemO, nElemL, nElemF
         logical       :: lmr
@@ -132,6 +140,20 @@ contains
             len   = sqrt(sum(mesh%elem_area(el)))
             nzmin = maxval(mesh%ulevels(el))
             nzmax = minval(mesh%nlevels(el))
+            if (visc_cap_c > 0.0_WP) then           ! stability cap (off by default)
+                vcap = visc_cap_c*len/dt
+                do nz = nzmin, nzmax-1
+                    u1 = UV(1,nz,el(1)) - UV(1,nz,el(2))
+                    v1 = UV(2,nz,el(1)) - UV(2,nz,el(2))
+                    vi = u1*u1 + v1*v1
+                    vi = sqrt(min(max(dynamics%visc_gamma0,              &
+                                  max(dynamics%visc_gamma1*sqrt(vi),     &
+                                      dynamics%visc_gamma2*vi)),         &
+                                  vcap)*len)
+                    update_u(nz) = u1*vi
+                    update_v(nz) = v1*vi
+                end do
+            else
             do nz = nzmin, nzmax-1
                 u1 = UV(1,nz,el(1)) - UV(1,nz,el(2))
                 v1 = UV(2,nz,el(1)) - UV(2,nz,el(2))
@@ -143,6 +165,7 @@ contains
                 update_u(nz) = u1*vi
                 update_v(nz) = v1*vi
             end do
+            end if
             ! symmetric edge scatter (OpenMP-off oracle -> serial, L16)
             U_c(nzmin:nzmax-1, el(1)) = U_c(nzmin:nzmax-1, el(1)) - update_u(nzmin:nzmax-1)
             V_c(nzmin:nzmax-1, el(1)) = V_c(nzmin:nzmax-1, el(1)) - update_v(nzmin:nzmax-1)
@@ -168,6 +191,22 @@ contains
             len   = sqrt(sum(mesh%elem_area(el)))
             nzmin = maxval(mesh%ulevels(el))
             nzmax = minval(mesh%nlevels(el))
+            if (visc_cap_c > 0.0_WP) then           ! stability cap (off by default)
+                vcap = visc_cap_c*len/dt
+                do nz = nzmin, nzmax-1
+                    u1 = UV(1,nz,el(1)) - UV(1,nz,el(2))
+                    v1 = UV(2,nz,el(1)) - UV(2,nz,el(2))
+                    vi = u1*u1 + v1*v1
+                    vi = -dt*sqrt(min(max(dynamics%visc_gamma0,          &
+                                      max(dynamics%visc_gamma1*sqrt(vi), &
+                                          dynamics%visc_gamma2*vi)),     &
+                                      vcap)*len)
+                    viLapl = dt*max(dynamics%visc_gamma0_h,                       &
+                                    dynamics%visc_gamma1_h*sqrt(u1*u1+v1*v1))*len
+                    update_u(nz) = vi*(U_c(nz,el(1))-U_c(nz,el(2))) + viLapl*u1
+                    update_v(nz) = vi*(V_c(nz,el(1))-V_c(nz,el(2))) + viLapl*v1
+                end do
+            else
             do nz = nzmin, nzmax-1
                 u1 = UV(1,nz,el(1)) - UV(1,nz,el(2))
                 v1 = UV(2,nz,el(1)) - UV(2,nz,el(2))
@@ -182,6 +221,7 @@ contains
                 update_u(nz) = vi*(U_c(nz,el(1))-U_c(nz,el(2))) + viLapl*u1
                 update_v(nz) = vi*(V_c(nz,el(1))-V_c(nz,el(2))) + viLapl*v1
             end do
+            end if
             ! symmetric edge scatter into UV_rhs (OpenMP-off oracle -> serial, L16)
             UV_rhs(1,nzmin:nzmax-1,el(1)) = UV_rhs(1,nzmin:nzmax-1,el(1)) - update_u(nzmin:nzmax-1)/mesh%elem_area(el(1))
             UV_rhs(2,nzmin:nzmax-1,el(1)) = UV_rhs(2,nzmin:nzmax-1,el(1)) - update_v(nzmin:nzmax-1)/mesh%elem_area(el(1))

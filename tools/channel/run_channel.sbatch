@@ -18,7 +18,7 @@
 #   <momadv>      FESOM3_MOMADV_OPT: 1 = vector invariant, 2 = flux form
 #   [np]          MPI ranks, default 128 (one compute node)
 #
-# The block below sets every geometry, time and physics knob to its default; export a FESOM3_* variable
+# The block below sets every knob of the channel setup to its default; export a FESOM3_* variable
 # before sbatch to override it (sbatch passes the environment; run_config.txt records the result).
 # Restart: checkpoints every FESOM3_RESTART_LENGTH FESOM3_RESTART_UNIT into <run>/restart (created
 # here). Submitting the same experiment again RESUMES from the newest checkpoint: the driver
@@ -49,7 +49,7 @@ export FESOM3_MESH_DIR=$MESH
 export FESOM3_MOMADV_OPT=$MOMADV
 export FESOM3_CHANNEL_RUN_DIR=$RUN
 export FESOM3_GIT=${FESOM3_GIT:-$($GIT -C "$SRC" describe --always --dirty 2> /dev/null || echo unknown)}
-# ---- geometry and time -------------------------------------------------------------
+# ---- geometry and time ----------------------------------------------------------------------
 export FESOM3_CYCLIC_DEG=${FESOM3_CYCLIC_DEG:-40}
 export FESOM3_CHANNEL_LAT_S=${FESOM3_CHANNEL_LAT_S:-29.9151593474}
 export FESOM3_CHANNEL_LAT_N=${FESOM3_CHANNEL_LAT_N:-44.9122610802}
@@ -58,7 +58,7 @@ export FESOM3_START_CLOCK=${FESOM3_START_CLOCK:-"0 1 1"}
 export FESOM3_RUN_LENGTH=${FESOM3_RUN_LENGTH:-5}
 export FESOM3_RUN_UNIT=${FESOM3_RUN_UNIT:-y}
 export FESOM3_WHICH_ALE=${FESOM3_WHICH_ALE:-linfs}
-# ---- physics -----------------------------------------------------------------------
+# ---- physics --------------------------------------------------------------------------------
 export FESOM3_RVO_UPWIND=${FESOM3_RVO_UPWIND:-1.0}
 export FESOM3_EOS=${FESOM3_EOS:-linear}
 export FESOM3_EOS_ALPHA=${FESOM3_EOS_ALPHA:-2.5e-4}
@@ -86,7 +86,7 @@ export FESOM3_SSH_PRECOND=${FESOM3_SSH_PRECOND:-jacobi}
 export FESOM3_SSH_SOLTOL=${FESOM3_SSH_SOLTOL:-1e-5}
 # not used by the channel runs (AB2 + CG SSH solve): a leftover setting would change the scheme
 unset FESOM3_RK3 FESOM3_SSH_SE
-# ---- output and restart -------------------------------------------------------
+# ---- output and restart ---------------------------------------------------------------------
 # moments (yearly, float64) and snapshots (5-daily, float32): the driver's built-in lists; point
 # FESOM3_NAMELIST_IO_MEANS / _SNAP at a namelist.io to change them
 export FESOM3_RESTART=$RUN/restart

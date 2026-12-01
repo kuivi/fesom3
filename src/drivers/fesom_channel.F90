@@ -54,7 +54,12 @@ program fesom_channel
     !   9. Every FESOM3_CHANNEL_DIAG_EVERY steps (default 1 day) a diagnostics line: max|uv|,
     !      max|eta|, max|w|, T range, max CFL_z, heat content, cumulative relaxation source and the
     !      residual heat change (linfs surface leak + roundoff), and (np > 1) the halo check
-    !      max|T_halo - T_owner| after the relaxation. Stops on a non-finite value.
+    !      max|T_halo - T_owner| after the relaxation. Stops on a non-finite value. The line ends
+    !      with where the maxima of |u|,|v| (element), |eta|, |w| and CFL_z (node) sit: lon, lat,
+    !      level index, nominal depth, global element/node id, rank (read-only), and with the largest
+    !      element-to-element velocity jump |du| and the largest option-7 edge number
+    !      D = max(gamma0, gamma1|du|, gamma2|du|^2)*dt/len over interior edges and levels, with where
+    !      each sits (edge_jumps). The explicit gamma2 term overshoots once D passes about 1/64.
     !
     ! Environment (all optional unless marked):
     !   FESOM3_MESH_DIR           mesh folder (REQUIRED); dist_<NP>/ at NP > 1
@@ -81,15 +86,23 @@ program fesom_channel
     !   FESOM3_CD                 quadratic bottom drag                        default 0.001
     !   FESOM3_VISC_GAMMA0/1/2    option-7 coefficients [m/s, -, s/m]          default 0.003 / 0.1 / 0.285
     !   FESOM3_VISC_GAMMA0_H/1_H  harmonic part                                default 0 / 0
+    !   FESOM3_VISC_CAP           cap c of the option-7 coefficient at c*len/dt (stability test,
+    !                             a stability limit; 0 <= c < 1)               default 0 = off
     !   FESOM3_MIX_PP             PP coefficient                               default 0.01
     !   FESOM3_A_VER / _K_VER     background viscosity / diffusivity [m2/s]    default 1e-4 / 1e-5
     !   FESOM3_INSTABMIX_KV       convective mixing coefficient [m2/s]         default 0.1
     !   FESOM3_CHANNEL_OUT_MEANS  moments folder, or 'off'                     default <run>/out_means
     !   FESOM3_CHANNEL_OUT_SNAP   snapshot folder, or 'off'                    default <run>/out_snap
-    !   FESOM3_NAMELIST_IO_MEANS  namelist.io for the moments (else built-in)
-    !   FESOM3_NAMELIST_IO_SNAP   namelist.io for the snapshots (else built-in)
+    !   FESOM3_NAMELIST_IO_MEANS  namelist.io for the moments (else the built-in list)
+    !   FESOM3_NAMELIST_IO_SNAP   namelist.io for the snapshots (else the built-in list)
     !   FESOM3_CHANNEL_MESHDIAG   1 = write <run>/fesom.mesh.diag.zarr on a cold start, 0 = no   default 1
     !   FESOM3_CHANNEL_DIAG_EVERY diagnostics cadence [steps]                  default steps per day
+    !   FESOM3_CHANNEL_DUMP_FROM  "<year> <day>": from that model day on, every diagnostics call
+    !                             also writes the columns at the max|uv|, max|w| and max cflz
+    !                             points to <run>/dump_columns_r<rank>.txt (debugging) default off
+    !   FESOM3_CHANNEL_DUMP_GID   "<node gid> <element gid>" (0 = none): the dump writes these fixed
+    !                             points instead (node column; element and its edge neighbours,
+    !                             top 8 levels, with |du| and D per edge)             default off
     !   FESOM3_RESTART            checkpoint folder (turns restarts on)
     !   FESOM3_RESTART_IN         where a launch looks for a checkpoint        default FESOM3_RESTART
     !   FESOM3_RESTART_LENGTH/_UNIT  checkpoint cadence                        default 1 y
@@ -141,6 +154,7 @@ program fesom_channel
     use oce_dyn_vinv,       only: relative_vorticity
     use oce_ale,            only: update_thickness_ale
     use mod_halo,           only: exchange_nod
+    use oce_dyn_visc,       only: visc_cap_c
     use mod_io_zarr,        only: zarr_mkdir
     use mod_io_meshdiag,    only: meshdiag_write
     use mod_io_means,       only: t_io_means, t_io_config, t_io_entry, t_means_clock, MEANS_MAXF, &
@@ -177,6 +191,12 @@ program fesom_channel
     character(len=512)  :: start_clock
     character(len=16)   :: eos_mode, ale_mode
     integer       :: spd, momadv_env, pert_k, diag_every, clk_d0, clk_y0, clk_unit
+    character(len=64) :: dump_from = ''                ! FESOM3_CHANNEL_DUMP_FROM ("<year> <day>")
+    integer       :: dump_y = -1, dump_d = -1, dump_unit = 0
+    logical       :: dump_open = .false.               ! newunit= gives NEGATIVE unit numbers: keep a flag
+    character(len=64) :: dump_gid = ''                 ! FESOM3_CHANNEL_DUMP_GID ("<node gid> <element gid>")
+    integer       :: dump_gnode = 0, dump_gelem = 0
+    real(kind=WP) :: visc_cap = 0.0_WP                 ! FESOM3_VISC_CAP (0 = off)
     real(kind=WP) :: dt, clk_t0
     real(kind=WP) :: cyclic_deg, lat_s, lat_n, lat_mid
     real(kind=WP) :: visc_g0, visc_g1, visc_g2, visc_g0h, visc_g1h
@@ -314,6 +334,7 @@ program fesom_channel
     dyn%visc_gamma2   = visc_g2
     dyn%visc_gamma0_h = visc_g0h
     dyn%visc_gamma1_h = visc_g1h
+    visc_cap_c        = visc_cap                       ! 0 = off: visc_filt_bidiff unchanged
     dyn%use_wsplit    = .false.
 
     !===========================================================================
@@ -611,7 +632,7 @@ contains
         character(len=32), parameter :: ignored(10) = [character(len=32) :: &
             'FESOM3_FER_GM', 'FESOM3_REDI', 'FESOM3_MIX_KPP', 'FESOM3_MIX_TKE', 'FESOM3_SW_PENE', &
             'FESOM3_WSPLIT', 'FESOM3_OUTPUT', 'FESOM3_IC_FILE', 'FESOM3_FORCING_DIR', 'FESOM3_N2_SPLINES']
-        integer :: i
+        integer :: i, ios
 
         if (.not. env_set('FESOM3_MESH_DIR', mesh_dir)) call die('FESOM3_MESH_DIR is required')
         mesh_dir = strip_slash(mesh_dir)
@@ -692,6 +713,9 @@ contains
         call env_real('FESOM3_VISC_GAMMA2', visc_g2)
         call env_real('FESOM3_VISC_GAMMA0_H', visc_g0h)
         call env_real('FESOM3_VISC_GAMMA1_H', visc_g1h)
+        visc_cap = 0.0_WP
+        call env_real('FESOM3_VISC_CAP', visc_cap)
+        if (visc_cap < 0.0_WP .or. visc_cap >= 1.0_WP) call die('FESOM3_VISC_CAP must be in [0, 1)')
         C_d = 0.001_WP
         call env_real('FESOM3_CD', C_d)
         mix_coeff_PP = 0.01_WP; A_ver = 1.0e-4_WP; K_ver = 1.0e-5_WP; instabmix_kv = 0.1_WP
@@ -716,6 +740,20 @@ contains
         diag_every = spd
         call env_int('FESOM3_CHANNEL_DIAG_EVERY', diag_every)
         if (diag_every < 1) call die('FESOM3_CHANNEL_DIAG_EVERY must be >= 1')
+        dump_from = ''
+        call env_str('FESOM3_CHANNEL_DUMP_FROM', dump_from)
+        if (len_trim(dump_from) > 0) then
+            read(dump_from, *, iostat=ios) dump_y, dump_d
+            if (ios /= 0) call die('FESOM3_CHANNEL_DUMP_FROM: "<year> <day>" expected, got "'//trim(dump_from)//'"')
+        end if
+        dump_gid = ''
+        call env_str('FESOM3_CHANNEL_DUMP_GID', dump_gid)
+        if (len_trim(dump_gid) > 0) then
+            read(dump_gid, *, iostat=ios) dump_gnode, dump_gelem
+            if (ios /= 0 .or. dump_gnode < 0 .or. dump_gelem < 0) &
+                call die('FESOM3_CHANNEL_DUMP_GID: "<node gid> <element gid>" expected, got "'//trim(dump_gid)//'"')
+            if (dump_y < 0) call die('FESOM3_CHANNEL_DUMP_GID needs FESOM3_CHANNEL_DUMP_FROM')
+        end if
 
         git_rev = 'unknown'
         call env_str('FESOM3_GIT', git_rev)
@@ -1579,7 +1617,7 @@ contains
     end subroutine setup_object
 
     subroutine default_list(kind, list, nlist)
-        ! yearly float64 moments; float32 snapshots every 5 days
+        ! built-in lists: yearly float64 moments; float32 snapshots every 5 days
         character(len=*), intent(in)  :: kind
         type(t_io_entry), intent(out) :: list(:)
         integer,          intent(out) :: nlist
@@ -1771,6 +1809,8 @@ contains
         write(u,'(a)') 'run.restart_in = '//trim(restart_in)
         write(u,'(a)') 'run.restart_cadence = '//istr(restart_length)//' '//trim(restart_length_unit)
         write(u,'(a)') 'run.diag_every = '//istr(diag_every)
+        write(u,'(a)') 'run.dump_from = '//pick(len_trim(dump_from) > 0, trim(dump_from), 'off')
+        write(u,'(a)') 'run.dump_gid = '//pick(len_trim(dump_gid) > 0, trim(dump_gid), 'off')
         write(u,'(a)') 'out.means = '//pick(do_means, out_means_dir, 'off')
         write(u,'(a)') 'out.snap = '//pick(do_snap, out_snap_dir, 'off')
         write(u,'(a)') 'out.namelist_means = '//pick(len_trim(nml_means) > 0, nml_means, 'built-in')
@@ -1818,6 +1858,7 @@ contains
         write(u,'(a)') 'phys.visc_gamma2 = '//rstr(visc_g2)
         write(u,'(a)') 'phys.visc_gamma0_h = '//rstr(visc_g0h)
         write(u,'(a)') 'phys.visc_gamma1_h = '//rstr(visc_g1h)
+        write(u,'(a)') 'phys.visc_cap = '//pick(visc_cap > 0.0_WP, rstr(visc_cap)//' (coefficient <= c*len/dt)', 'off')
         write(u,'(a)') 'phys.C_d = '//rstr(C_d)
         write(u,'(a)') 'phys.mix_scheme = PP (Kv0_const true)'
         write(u,'(a)') 'phys.mix_coeff_PP = '//rstr(mix_coeff_PP)
@@ -1868,7 +1909,9 @@ contains
         integer, intent(in) :: step
         real(kind=WP)      :: v(8)
         real(kind=WP_full) :: heat, srcg, resid
-        integer :: i, k
+        integer :: i, k, win(4)
+        real(kind=real64)  :: wq(6, 4)
+        character(len=512) :: wstr, jstr
         v = 0.0_WP
         v(1) = maxval(abs(dyn%uv(:, :, 1:nElemO)))
         v(2) = maxval(abs(dyn%eta_n(1:nNodO)))
@@ -1892,17 +1935,284 @@ contains
         srcg = src_loc
         call MPI_Allreduce(MPI_IN_PLACE, srcg, 1, MPI_WP_FULL, MPI_SUM, partit%MPI_COMM_FESOM, ierr)
         resid = (heat - heat0) - srcg
+        call max_locations(wstr, win, wq)
+        call edge_jumps(jstr)
+        if (dump_y >= 0) then
+            if (yearnew > dump_y .or. (yearnew == dump_y .and. daynew >= dump_d)) then
+                if (dump_gnode > 0 .or. dump_gelem > 0) then
+                    call dump_fixed(step)
+                else
+                    call dump_columns(step, win, wq)
+                end if
+            end if
+        end if
         if (partit%mype == 0) then
-            write(*,'(a,i0,a,i4.4,a,i3.3,a,i5.5,a,f10.4,7(a,es11.4),a,es24.16,a,es13.6,a,es13.6,a,es10.3)') &
+            write(*,'(a,i0,a,i4.4,a,i3.3,a,i5.5,a,f10.4,7(a,es11.4),a,es24.16,a,es13.6,a,es13.6,a,es10.3,a)') &
                 ME//': step ', step, ' clock ', yearnew, '.', daynew, '.', int(timenew), &
                 ' day ', real(step, WP)/real(spd, WP), '  max|uv|=', v(1), '  max|eta|=', v(2), '  max|w|=', v(3), &
                 '  Tmin=', -v(5), '  Tmax=', v(4), '  cflz=', v(6), '  halo_dT=', v(7), &
                 '  heat=', heat, '  relax_src=', srcg, '  resid=', resid, '  resid/heat=', &
-                resid/max(abs(heat0), tiny(1.0_WP_full))
+                resid/max(abs(heat0), tiny(1.0_WP_full)), trim(wstr)//trim(jstr)
             flush(output_unit)
         end if
         if (v(8) > 0.0_WP .or. .not. ieee_is_finite(real(heat, WP))) &
             call die('non-finite state at step '//istr(step))
     end subroutine diagnostics
+
+    subroutine max_locations(wstr, win, wq)
+        ! where the maxima of the diagnostics line sit (read-only on the state). Per rank
+        ! the maxloc over the owned points, gathered to every rank; the global winner is the largest
+        ! value, ties to the lowest rank. q = 1 |u|,|v| (element), 2 |eta|, 3 |w|, 4 cfl_z (node).
+        ! wstr: the text rank 0 appends to the line; win(q): the winning rank; wq(:,q): the winner's
+        ! (value, lon, lat, level, depth, global id).
+        character(len=*),  intent(out) :: wstr
+        integer,           intent(out) :: win(4)
+        real(kind=real64), intent(out) :: wq(6, 4)
+        real(kind=real64) :: loc(6, 4), allloc(6, 4, partit%npes), lo, la
+        integer :: i3(3), i2(2), q, kk, ee, nn, ier
+        character(len=4), parameter :: qname(4) = ['uv  ', 'eta ', 'w   ', 'cflz']
+        character(len=96) :: b
+        loc = -1.0_real64
+        i3 = maxloc(abs(dyn%uv(:, :, 1:nElemO)))                 ! (component, level, element)
+        kk = i3(2); ee = i3(3)
+        call elem_lonlat(ee, lo, la)
+        loc(:, 1) = [real(abs(dyn%uv(i3(1), kk, ee)), real64), lo, la, real(kk, real64), &
+                     real(mesh%Z(kk), real64), real(partit%myList_elem2D(ee), real64)]
+        nn = maxloc(abs(dyn%eta_n(1:nNodO)), 1)
+        loc(:, 2) = [real(abs(dyn%eta_n(nn)), real64), real(mesh%coord_nod2D(1, nn), real64)/rad, &
+                     real(mesh%coord_nod2D(2, nn), real64)/rad, 0.0_real64, 0.0_real64, &
+                     real(partit%myList_nod2D(nn), real64)]
+        i2 = maxloc(abs(dyn%w(:, 1:nNodO)))                      ! (interface, node)
+        kk = i2(1); nn = i2(2)
+        loc(:, 3) = [real(abs(dyn%w(kk, nn)), real64), real(mesh%coord_nod2D(1, nn), real64)/rad, &
+                     real(mesh%coord_nod2D(2, nn), real64)/rad, real(kk, real64), &
+                     real(mesh%zbar(kk), real64), real(partit%myList_nod2D(nn), real64)]
+        i2 = maxloc(dyn%cfl_z(:, 1:nNodO))
+        kk = i2(1); nn = i2(2)
+        loc(:, 4) = [real(dyn%cfl_z(kk, nn), real64), real(mesh%coord_nod2D(1, nn), real64)/rad, &
+                     real(mesh%coord_nod2D(2, nn), real64)/rad, real(kk, real64), &
+                     real(mesh%zbar(kk), real64), real(partit%myList_nod2D(nn), real64)]
+        if (partit%npes > 1) then
+            call MPI_Allgather(loc, 24, MPI_DOUBLE_PRECISION, allloc, 24, MPI_DOUBLE_PRECISION, &
+                               partit%MPI_COMM_FESOM, ier)
+        else
+            allloc(:, :, 1) = loc
+        end if
+        wstr = '  where:'
+        do q = 1, 4
+            win(q) = maxloc(allloc(1, q, :), 1) - 1
+            wq(:, q) = allloc(:, q, win(q) + 1)
+            write(b, '(1x,a,1x,f8.3,1x,f7.3,a,i0,a,f0.1,a,i0,a,i0)') trim(qname(q)), wq(2, q), wq(3, q), &
+                ' k', nint(wq(4, q)), ' z', wq(5, q), ' g', nint(wq(6, q)), ' r', win(q)
+            wstr = trim(wstr)//' '//trim(b)//merge(' |', '  ', q < 4)
+        end do
+    end subroutine max_locations
+
+    subroutine elem_lonlat(ee, lo, la)
+        ! element centre in degrees: vertex mean with the longitudes unwrapped at the cyclic seam
+        integer,           intent(in)  :: ee
+        real(kind=real64), intent(out) :: lo, la
+        real(kind=WP) :: d, l1
+        integer :: j, nv
+        nv = mesh%elem2D_nnodes(ee)
+        l1 = real(mesh%coord_nod2D(1, mesh%elem2D_nodes(1, ee)), WP)
+        lo = 0.0_real64; la = 0.0_real64
+        do j = 1, nv
+            d = real(mesh%coord_nod2D(1, mesh%elem2D_nodes(j, ee)), WP) - l1
+            call trim_cyclic(d)
+            lo = lo + real(l1 + d, real64)
+            la = la + real(mesh%coord_nod2D(2, mesh%elem2D_nodes(j, ee)), real64)
+        end do
+        lo = lo/real(nv, real64)/rad; la = la/real(nv, real64)/rad
+        if (lo < 0.0_real64) lo = lo + real(cyclic_deg, real64)
+        if (lo >= real(cyclic_deg, real64)) lo = lo - real(cyclic_deg, real64)
+    end subroutine elem_lonlat
+
+    subroutine dump_columns(step, win, wq)
+        ! FESOM3_CHANNEL_DUMP_FROM: the rank that holds a maximum writes that point's column to
+        ! <run>/dump_columns_r<rank>.txt: for |u|,|v| the element (u, v, helem per level and eta at
+        ! its vertices), for |w| and cfl_z the node (w, cfl_z, N^2 on interfaces; T, hnode, uvnode on
+        ! layers; eta). Debugging aid; reads the state only.
+        integer,           intent(in) :: step, win(4)
+        real(kind=real64), intent(in) :: wq(6, 4)
+        integer :: q, ee, nn, kk, j, gid
+        character(len=4), parameter :: qname(4) = ['uv  ', 'eta ', 'w   ', 'cflz']
+        do q = 1, 4
+            if (q == 2 .or. win(q) /= partit%mype) cycle
+            gid = nint(wq(6, q))
+            call open_dump()
+            write(dump_unit, '(a,i0,a,i4.4,a,i3.3,a,i5.5,a,a,a,es12.5,a,f8.3,1x,f7.3,a,i0,a,i0)') &
+                '# step ', step, ' clock ', yearnew, '.', daynew, '.', int(timenew), '  max ', trim(qname(q)), &
+                ' = ', wq(1, q), '  at ', wq(2, q), wq(3, q), '  level ', nint(wq(4, q)), '  global id ', gid
+            if (q == 1) then
+                ee = findloc(partit%myList_elem2D(1:nElemO), gid, 1)
+                write(dump_unit, '(a,4(1x,i0))') '# vertices (global):', &
+                    (partit%myList_nod2D(mesh%elem2D_nodes(j, ee)), j = 1, mesh%elem2D_nnodes(ee))
+                write(dump_unit, '(a,4(1x,es12.5))') '# eta at the vertices:', &
+                    (dyn%eta_n(mesh%elem2D_nodes(j, ee)), j = 1, mesh%elem2D_nnodes(ee))
+                write(dump_unit, '(a)') '#  k        Z            u            v        helem'
+                do kk = mesh%ulevels(ee), mesh%nlevels(ee) - 1
+                    write(dump_unit, '(i4,4(1x,es12.5))') kk, mesh%Z(kk), dyn%uv(1, kk, ee), dyn%uv(2, kk, ee), &
+                        mesh%helem(kk, ee)
+                end do
+            else
+                nn = findloc(partit%myList_nod2D(1:nNodO), gid, 1)
+                write(dump_unit, '(a,es12.5,a,i0,a,i0)') '# eta ', dyn%eta_n(nn), '  levels ', &
+                    mesh%ulevels_nod2D(nn), '..', mesh%nlevels_nod2D(nn)
+                write(dump_unit, '(a)') '#  k     zbar         w        cfl_z         N2            T        hnode' // &
+                    '      uvnode_u     uvnode_v'
+                do kk = mesh%ulevels_nod2D(nn), mesh%nlevels_nod2D(nn) - 1
+                    write(dump_unit, '(i4,8(1x,es12.5))') kk, mesh%zbar(kk), dyn%w(kk, nn), dyn%cfl_z(kk, nn), &
+                        dyn%work%bvfreq(kk, nn), tracers%data(1)%values(kk, nn), mesh%hnode(kk, nn), &
+                        dyn%uvnode(1, kk, nn), dyn%uvnode(2, kk, nn)
+                end do
+                kk = mesh%nlevels_nod2D(nn)
+                write(dump_unit, '(i4,4(1x,es12.5))') kk, mesh%zbar(kk), dyn%w(kk, nn), dyn%cfl_z(kk, nn), &
+                    dyn%work%bvfreq(kk, nn)
+            end if
+            flush(dump_unit)
+        end do
+    end subroutine dump_columns
+
+    subroutine open_dump()
+        ! the per-rank dump file, opened once per launch (status replace)
+        if (.not. dump_open) then
+            open(newunit=dump_unit, file=trim(run_dir)//'/dump_columns_r'//istr(partit%mype)//'.txt', &
+                 status='replace', action='write')
+            dump_open = .true.
+        end if
+    end subroutine open_dump
+
+    subroutine edge_jumps(jstr)
+        ! The largest element-to-element velocity jump |du| across an interior edge and the
+        ! largest edge number of the option-7 coefficient, D = max(gamma0, gamma1|du|, gamma2|du|^2)*dt/len
+        ! (len = sqrt(A1 + A2) as in visc_filt_bidiff; the coefficient BEFORE any FESOM3_VISC_CAP), with
+        ! where each sits: edge midpoint lon lat, level, the two elements' global ids, rank. Edges as
+        ! visc_filt_bidiff loops them (owned + halo, interior only); ties go to the lowest rank.
+        ! jstr: text rank 0 appends to the diagnostics line (no '=', so read_diag ignores it).
+        character(len=*), intent(out) :: jstr
+        integer :: nNO, nNL, nEO, nEL, nLO, nLL, nLF, ed, el(2), nz, q, w, ier, n1, n2, eq(2)
+        real(kind=WP) :: u1, v1, du, len, dd, d
+        real(kind=real64) :: loc(7, 2), allloc(7, 2, partit%npes), lo, la
+        character(len=160) :: b
+        character(len=2), parameter :: qn(2) = ['du', 'D ']
+        call local_dims(mesh, partit, nNO, nNL, nEO, nEL, nLO, nLL, nLF)
+        loc = -1.0_real64
+        eq = 0
+        do ed = 1, nEL
+            if (partit%npes > 1) then
+                if (partit%myList_edge2D(ed) > mesh%edge2D_in) cycle
+            else
+                if (ed > mesh%edge2D_in) cycle
+            end if
+            el  = mesh%edge_tri(:, ed)
+            len = sqrt(mesh%elem_area(el(1)) + mesh%elem_area(el(2)))
+            do nz = maxval(mesh%ulevels(el)), minval(mesh%nlevels(el)) - 1
+                u1 = dyn%uv(1, nz, el(1)) - dyn%uv(1, nz, el(2))
+                v1 = dyn%uv(2, nz, el(1)) - dyn%uv(2, nz, el(2))
+                du = sqrt(u1*u1 + v1*v1)
+                dd = max(dyn%visc_gamma0, max(dyn%visc_gamma1*du, dyn%visc_gamma2*du*du))*dt/len
+                if (du > loc(1, 1)) then
+                    loc(1, 1) = du; loc(4, 1) = nz; loc(7, 1) = dd; eq(1) = ed
+                end if
+                if (dd > loc(1, 2)) then
+                    loc(1, 2) = dd; loc(4, 2) = nz; loc(7, 2) = du; eq(2) = ed
+                end if
+            end do
+        end do
+        do q = 1, 2
+            if (eq(q) == 0) cycle
+            ed = eq(q); el = mesh%edge_tri(:, ed)
+            n1 = mesh%edges(1, ed); n2 = mesh%edges(2, ed)
+            d = real(mesh%coord_nod2D(1, n2) - mesh%coord_nod2D(1, n1), WP)
+            call trim_cyclic(d)
+            lo = (real(mesh%coord_nod2D(1, n1), real64) + 0.5_real64*real(d, real64))/rad
+            la = 0.5_real64*real(mesh%coord_nod2D(2, n1) + mesh%coord_nod2D(2, n2), real64)/rad
+            if (lo < 0.0_real64) lo = lo + real(cyclic_deg, real64)
+            if (lo >= real(cyclic_deg, real64)) lo = lo - real(cyclic_deg, real64)
+            loc(2, q) = lo; loc(3, q) = la
+            loc(5, q) = real(partit%myList_elem2D(el(1)), real64)
+            loc(6, q) = real(partit%myList_elem2D(el(2)), real64)
+        end do
+        if (partit%npes > 1) then
+            call MPI_Allgather(loc, 14, MPI_DOUBLE_PRECISION, allloc, 14, MPI_DOUBLE_PRECISION, &
+                               partit%MPI_COMM_FESOM, ier)
+        else
+            allloc(:, :, 1) = loc
+        end if
+        jstr = ''
+        do q = 1, 2
+            w = maxloc(allloc(1, q, :), 1)
+            write(b, '(a,a,1x,es11.4,1x,f8.3,1x,f7.3,a,i0,a,i0,a,i0,a,i0,a,a,1x,es10.3)') '  | ', trim(qn(q)), &
+                allloc(1, q, w), allloc(2, q, w), allloc(3, q, w), ' k', nint(allloc(4, q, w)), &
+                ' e', nint(allloc(5, q, w)), '/', nint(allloc(6, q, w)), ' r', w - 1, '  (', &
+                trim(merge('D ', 'du', q == 1)), allloc(7, q, w)
+            jstr = trim(jstr)//trim(b)//')'
+        end do
+    end subroutine edge_jumps
+
+    subroutine dump_fixed(step)
+        ! FESOM3_CHANNEL_DUMP_GID: every diagnostics call from FESOM3_CHANNEL_DUMP_FROM on, the rank
+        ! that owns node <node gid> writes its column (as dump_columns), and every rank that owns
+        ! element <element gid> writes u, v of the element and of its edge neighbours on the top 8
+        ! levels, with |du| and D (edge_jumps) per edge. Reads the state only.
+        integer, intent(in) :: step
+        integer :: nn, ee, kk, j, nv, nb(4)
+        real(kind=WP) :: u1, v1, du, dd, len
+        if (dump_gnode > 0) then
+            nn = findloc(partit%myList_nod2D(1:nNodO), dump_gnode, 1)
+            if (nn > 0) then
+                call open_dump()
+                write(dump_unit, '(a,i0,a,i4.4,a,i3.3,a,i5.5,a,i0,a,f8.3,1x,f7.3,a,es12.5)') '# step ', step, &
+                    ' clock ', yearnew, '.', daynew, '.', int(timenew), '  node g', dump_gnode, '  at ', &
+                    real(mesh%coord_nod2D(1, nn), real64)/rad, real(mesh%coord_nod2D(2, nn), real64)/rad, &
+                    '  eta ', dyn%eta_n(nn)
+                write(dump_unit, '(a)') '#  k     zbar         w        cfl_z         N2            T        hnode' // &
+                    '      uvnode_u     uvnode_v'
+                do kk = mesh%ulevels_nod2D(nn), mesh%nlevels_nod2D(nn) - 1
+                    write(dump_unit, '(i4,8(1x,es12.5))') kk, mesh%zbar(kk), dyn%w(kk, nn), dyn%cfl_z(kk, nn), &
+                        dyn%work%bvfreq(kk, nn), tracers%data(1)%values(kk, nn), mesh%hnode(kk, nn), &
+                        dyn%uvnode(1, kk, nn), dyn%uvnode(2, kk, nn)
+                end do
+                flush(dump_unit)
+            end if
+        end if
+        if (dump_gelem > 0) then
+            ee = findloc(partit%myList_elem2D(1:nElemO), dump_gelem, 1)
+            if (ee > 0) then
+                call open_dump()
+                nv = mesh%elem2D_nnodes(ee)
+                nb = ee
+                nb(1:nv) = mesh%elem_neighbors(1:nv, ee)
+                write(dump_unit, '(a,i0,a,i4.4,a,i3.3,a,i5.5,a,i0,a)', advance='no') '# step ', step, ' clock ', &
+                    yearnew, '.', daynew, '.', int(timenew), '  element g', dump_gelem, '  neighbours'
+                do j = 1, nv
+                    if (nb(j) == ee .or. nb(j) < 1 .or. nb(j) > size(dyn%uv, 3)) then
+                        write(dump_unit, '(a)', advance='no') ' none'
+                    else
+                        write(dump_unit, '(1x,i0)', advance='no') partit%myList_elem2D(nb(j))
+                    end if
+                end do
+                write(dump_unit, '(a)') ''
+                write(dump_unit, '(a)') '#  k    u_e          v_e         | per neighbour: u  v  |du|  D'
+                do kk = mesh%ulevels(ee), min(mesh%nlevels(ee) - 1, mesh%ulevels(ee) + 7)
+                    write(dump_unit, '(i4,2(1x,es12.5))', advance='no') kk, dyn%uv(1, kk, ee), dyn%uv(2, kk, ee)
+                    do j = 1, nv
+                        if (nb(j) == ee .or. nb(j) < 1 .or. nb(j) > size(dyn%uv, 3)) cycle
+                        if (kk >= mesh%nlevels(nb(j)) .or. kk < mesh%ulevels(nb(j))) cycle
+                        len = sqrt(mesh%elem_area(ee) + mesh%elem_area(nb(j)))
+                        u1 = dyn%uv(1, kk, ee) - dyn%uv(1, kk, nb(j))
+                        v1 = dyn%uv(2, kk, ee) - dyn%uv(2, kk, nb(j))
+                        du = sqrt(u1*u1 + v1*v1)
+                        dd = max(dyn%visc_gamma0, max(dyn%visc_gamma1*du, dyn%visc_gamma2*du*du))*dt/len
+                        write(dump_unit, '(a,4(1x,es11.4))', advance='no') ' |', dyn%uv(1, kk, nb(j)), &
+                            dyn%uv(2, kk, nb(j)), du, dd
+                    end do
+                    write(dump_unit, '(a)') ''
+                end do
+                flush(dump_unit)
+            end if
+        end if
+    end subroutine dump_fixed
 
 end program fesom_channel

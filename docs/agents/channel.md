@@ -4,8 +4,9 @@
 (2015, Ocean Modelling 93; "DW15"): unforced, ice-free, a meridional temperature gradient held by
 relaxation at the two walls, eddies from baroclinic instability. Its purpose is to compare meshes
 (uniform reference meshes against meshes with resolution transitions) and the two momentum
-advection forms under identical physics. It is a test driver: it builds its own state and does not
-change any library module. Everything below is in the first comment block of the file too.
+advection forms under identical physics. It is a test driver: it builds its own state and changes
+no library module except one switch that is off by default (`FESOM3_VISC_CAP`, a cap of the
+option-7 viscosity coefficient in `src/oce/oce_dyn_visc.F90`; section 2). Everything below is in the first comment block of the file too.
 
 ## Map
 
@@ -88,11 +89,17 @@ change any library module. Everything below is in the first comment block of the
     `heat` = sum of `T hnode areasvol` (owned nodes), `relax_src` = the cumulative relaxation source
     since the launch, `resid = heat - heat0 - relax_src` (linfs: the surface advective leak plus
     roundoff), `halo_dT` = max |T_halo - T_owner| after the relaxation (np > 1). A non-finite value stops
-    the run.
+    the run. The line ends with where the maxima sit,
+    `where: uv|eta|w|cflz <lon> <lat> k<level> z<depth> g<global id> r<rank>`, and with the largest
+    element-to-element velocity jump and the largest option-7 edge number with their places,
+    `| du <|du|> <lon> <lat> k<level> e<gid1>/<gid2> r<rank> (D <D there>) | D <D> ... (du <|du| there>)`,
+    D = max(gamma0, gamma1 |du|, gamma2 |du|^2) dt / len, len = sqrt(A1 + A2) as in `visc_filt_bidiff`
+    (the coefficient before any cap; over interior edges and all levels). These tail fields carry no
+    `=`, so the verify scripts' `read_diag` ignores them.
 
 ## 2. Environment
 
-Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the template default.
+Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the default given in the table.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -119,12 +126,15 @@ Required: `FESOM3_MESH_DIR`, `FESOM3_MOMADV_OPT`. Everything else has the templa
 | `FESOM3_CD` | 0.001 | bottom drag |
 | `FESOM3_VISC_GAMMA0`, `_GAMMA1`, `_GAMMA2` | 0.003, 0.1, 0.285 | option-7 viscosity |
 | `FESOM3_VISC_GAMMA0_H`, `_GAMMA1_H` | 0, 0 | harmonic part |
+| `FESOM3_VISC_CAP` | 0 (off) | cap c, 0 <= c < 1: the option-7 coefficient max(γ0, γ1\|Δu\|, γ2\|Δu\|²) is limited to c·len/dt in both passes (`oce_dyn_visc.F90`, module variable `visc_cap_c`). Why: the γ2 term is applied by forward Euler and grows with \|Δu\|², so above coefficient·dt/len ≈ 1/64 (an element checkerboard on a quad mesh) it amplifies the jump cubically instead of damping it. 0 runs the original loops unchanged |
 | `FESOM3_MIX_PP`, `FESOM3_A_VER`, `FESOM3_K_VER` | 0.01, 1e-4, 1e-5 | PP coefficient, background viscosity and diffusivity |
 | `FESOM3_INSTABMIX_KV` | 0.1 | convective mixing coefficient |
 | `FESOM3_CHANNEL_OUT_MEANS`, `_OUT_SNAP` | `<run>/out_means`, `<run>/out_snap` | output folders, `off` disables one |
 | `FESOM3_NAMELIST_IO_MEANS`, `_IO_SNAP` | built-in lists | `namelist.io` per object |
 | `FESOM3_CHANNEL_MESHDIAG` | 1 | write `<run>/fesom.mesh.diag.zarr` if missing |
 | `FESOM3_CHANNEL_DIAG_EVERY` | steps per day | diagnostics cadence [steps] |
+| `FESOM3_CHANNEL_DUMP_FROM` | off | "<year> <day>": from that day on, every diagnostics call also writes the columns at the max\|uv\|, max\|w\| and max cflz points to `<run>/dump_columns_r<rank>.txt` |
+| `FESOM3_CHANNEL_DUMP_GID` | off | "<node gid> <element gid>" (0 = none; needs `_DUMP_FROM`): dump these fixed points instead: the node column, and the element with its edge neighbours on the top 8 levels with \|Δu\| and D per edge |
 | `FESOM3_RESTART` | | checkpoint folder; turns restarts on; created by the driver |
 | `FESOM3_RESTART_IN` | `FESOM3_RESTART` | where a launch looks for a checkpoint |
 | `FESOM3_RESTART_LENGTH`, `_UNIT` | 1, y | checkpoint cadence (y, m, d, h, s) |
