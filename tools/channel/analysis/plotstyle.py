@@ -43,6 +43,21 @@ def colorbar(fig, im, ax, **kw):
         return fig.colorbar(im, ax=ax, **kw)
 
 
+def flat_ylim(ax, values, rel=1e-6):
+    """a linear y axis without offset notation; values constant to roundoff (h on a uniform mesh)
+    are shown as a flat line in a band of +-10 % around them instead of a zoom into the roundoff"""
+    import numpy as np
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if ax.get_yscale() != 'linear' or v.size == 0:
+        return
+    ax.ticklabel_format(axis='y', useOffset=False)
+    mag = np.abs(v).max()
+    if mag > 0 and v.max() - v.min() <= rel * mag:
+        c = 0.5 * (v.max() + v.min())
+        ax.set_ylim(c - 0.1 * mag, c + 0.1 * mag)
+
+
 def log_or_linear(ax, values):
     """log y axis when the positive values span more than a factor 20, else linear; minor tick
     labels on a log axis that spans less than two decades"""

@@ -6,12 +6,16 @@
 
 First the check: the runs' run_config (the cold-start launch, kept in each netCDF) may
 differ only in run.*, out.*, mesh.* (the mesh is what a comparison varies), time.nsteps,
-time.run_length, and the keys the caller declares with --vary (names: momadv = phys.momadv_opt,
-cyclic = grid.cyclic_deg + ic.pert_period_deg, dt, ale, or any run_config key, or a prefix ending
-in '.'). The analyses must share the window, bin width and relaxation width. Otherwise it refuses
-(exit 1) and lists every difference.
+time.run_length, grid.cyclic_source (provenance), and the keys the caller declares with --vary
+(names: momadv = phys.momadv_opt, cyclic = grid.cyclic_deg + ic.pert_period_deg, dt, ale, or any
+run_config key, or a prefix ending in '.'). The analyses must share the bin and relaxation widths,
+and unless declared: the window and its covered days (--vary window), the fine / coarse regions
+(--vary regions; better: analyse the uniform run with --regions-from <the other mesh>), the snapshot
+count and stride (--vary snapshots), the eddy wavenumber of the baseline (--vary eddy) and the code
+commit of every launch (--vary git). Otherwise it refuses (exit 1) and lists every difference.
 Then one figure per quantity (runs overlaid, transition strips of every run's mesh shaded, from the
-mesh's meta.txt as recorded in the netCDF) and <outdir>/summary.txt (area means band / fine / coarse).
+mesh's meta.txt as recorded in the netCDF) and <outdir>/summary.txt (area means band / fine / coarse
+/ frames, the noise table). --ref adds uniform runs (same check) as the reference noise of each scheme.
 Exit 0 done, 1 refused, 2 bad arguments.
 """
 import argparse
@@ -25,7 +29,21 @@ sys.path.insert(0, HERE)
 import chan_analysis as ca     # noqa: E402
 from analyse_run import need_xarray   # noqa: E402
 
-ANALYSIS_KEYS = ('window_years', 'bin_width_deg', 'relax_width_deg')
+ANALYSIS_KEYS = ('bin_width_deg', 'relax_width_deg')           # always equal
+# analysis attributes that must be equal unless the group is declared with --vary
+ANALYSIS_GROUPS = {
+    'window': ('window_years', 'window_days_covered'),
+    'regions': ('regions_def',),
+    'snapshots': ('snapshots_n', 'snapshots_stride'),
+    'eddy': ('eddy_k',),
+    'git': ('run_git',),
+}
+
+
+def load(xr, fn):
+    """an analysis in memory, its file closed"""
+    with xr.open_dataset(fn) as ds:
+        return ds.load()
 
 
 def parse_strips(s):
@@ -40,10 +58,16 @@ def parse_strips(s):
 def check(dss, labels, vary):
     """list of problems (empty = comparable)"""
     probs = []
-    for k in ANALYSIS_KEYS:
+    keys = list(ANALYSIS_KEYS) + [k for g, ks in ANALYSIS_GROUPS.items() if g not in vary for k in ks]
+    for k in keys:
         vals = [str(d.attrs.get(k)) for d in dss]
         if len(set(vals)) > 1:
-            probs.append(f'analysis {k} differs: ' + ', '.join(f'{lab}={v}' for lab, v in zip(labels, vals)))
+            hint = [g for g, ks in ANALYSIS_GROUPS.items() if k in ks]
+            probs.append(f'analysis {k} differs: ' + ', '.join(f'{lab}={v}' for lab, v in zip(labels, vals)) +
+                         (f'  (--vary {hint[0]})' if hint else ''))
+            if k == 'regions_def':
+                probs.append('  to compare over the same strips, analyse the uniform run with --regions-from '
+                             '<the transition mesh folder>')
     cfgs = [ca.config_text_to_dict(d.attrs['run_config']) for d in dss]
     for lab, key, v0, v in ca.comparison_problems(cfgs, labels, vary):
         probs.append(f'run_config {key}: {labels[0]}={v0}  {lab}={v}')
@@ -78,9 +102,11 @@ def fig_profiles(path, dss, labels, panels, title, logy=False):
             units = d[var].attrs.get('units', '')
         ax.set_title(ptitle, loc='left')
         ax.set_ylabel(units)
+        import plotstyle as ps
+        ys = np.concatenate([ln.get_ydata() for ln in ax.get_lines()] or [np.array([])])
         if logy:
-            import plotstyle as ps
-            ps.log_or_linear(ax, np.concatenate([ln.get_ydata() for ln in ax.get_lines()]))
+            ps.log_or_linear(ax, ys)
+        ps.flat_ylim(ax, ys)
     axs[0, 0].legend(loc='upper right', fontsize=8, ncol=min(4, len(labels) + 1))
     axs[-1, 0].set_xlabel('longitude [deg E] (0.25-deg bins, band between the relaxation zones)')
     fig.suptitle(title, x=0.01, ha='left', fontsize=10)
@@ -89,33 +115,65 @@ def fig_profiles(path, dss, labels, panels, title, logy=False):
     plt.close(fig)
 
 
-def fig_noise(path, dss, labels, tag, desc, dim='lon'):
-    """fine-part normalisation (top) and relative to the fine part with the mesh baseline (bottom), at
-    mid-depth"""
+def mid(d):
+    return int(str(d.attrs['level_mid_level']).split()[0])
+
+
+def momadv(d):
+    return ca.config_text_to_dict(d.attrs['run_config']).get('phys.momadv_opt', '?')
+
+
+def ref_points(refs, tag):
+    """{momadv: [(h_fine_km, fine plateau of noise_local at mid-depth)]} of the uniform reference runs"""
+    out = {}
+    for r in refs:
+        nm = r['noise_mid']
+        st = dict(zip([str(s) for s in r['noise_stat'].values], nm.values[[str(f) for f in r['noise_field'].values]
+                                                                          .index(tag)]))
+        if np.isfinite(st['fine']) and np.isfinite(st['h_fine_km']):
+            out.setdefault(momadv(r), []).append((st['h_fine_km'], st['fine']))
+    return out
+
+
+def fig_noise(path, dss, labels, tag, desc, dim='lon', refs=()):
+    """at mid-depth: the fine-part normalisation (top); noise_local with the run's own plateau expectation
+    (dotted) and the reference of uniform runs of the same scheme (dash-dot, with --ref) (middle);
+    the excess noise_local / own expectation (bottom)"""
     import matplotlib.pyplot as plt
+    import plotstyle as ps
     sfx = '' if dim == 'lon' else '_lat'
-    fig, axs = plt.subplots(2, 1, figsize=(10, 6), sharex=True)
+    fig, axs = plt.subplots(3, 1, figsize=(10, 8.4), sharex=True)
     for ax in axs:
         shade(ax, dss, dim)
+    rp = ref_points(refs, tag)
     for i, (d, lab) in enumerate(zip(dss, labels)):
         v = f'noise_{tag}{sfx}'
         if v not in d:
             continue
-        k = int(str(d.attrs['level_mid_level']).split()[0])
+        k = mid(d)
         dep = float(d['nz'].values[k])
         x = d[dim].values
+        c = style(i)['color']
         axs[0].plot(x, d[v].values[k], lw=1.5, label=f'{lab} ({dep:g} m)', **style(i))
-        axs[1].plot(x, d[f'noise_rel_{tag}{sfx}'].values[k], lw=1.5, label=lab, **style(i))
-        axs[1].plot(x, d[f'base_eddy_noise_rel{sfx}'].values, lw=1.0, color=style(i)['color'], ls=':', alpha=0.9,
-                    label=f'{lab}: mesh baseline (eddy field)')
-    axs[0].set_title(f'grid-scale noise of {desc} at mid-depth: residual RMS / field RMS in the fine part', loc='left')
-    axs[1].set_title('the same relative to its fine-part value; dotted: the mesh baseline (analytic eddy-scale field)',
+        axs[1].plot(x, d[f'noise_local_{tag}{sfx}'].values[k], lw=1.5, label=lab, **style(i))
+        axs[1].plot(x, d[f'noise_expect_{tag}{sfx}'].values[k], lw=1.0, color=c, ls=':', label=f'{lab}: own plateaus')
+        if momadv(d) in rp:
+            axs[1].plot(x, ca.reference_expectation(d[f'h_km{sfx}'].values, rp[momadv(d)]), lw=1.0, color=c,
+                        ls='-.', label=f'{lab}: uniform runs, same scheme')
+        axs[2].plot(x, d[f'noise_excess_{tag}{sfx}'].values[k], lw=1.5, label=lab, **style(i))
+    axs[2].axhline(1.0, color=ps.TEXT2, lw=0.8)
+    axs[0].set_title(f'grid-scale noise of {desc} at mid-depth: residual RMS / field RMS in the fine part',
                      loc='left')
-    import plotstyle as ps
-    for ax in axs:
+    axs[1].set_title('residual RMS / field RMS in the same bin; dotted: expectation from the run\'s fine and coarse '
+                     'plateaus (power law in h)', loc='left')
+    axs[2].set_title('excess over the own expectation (1 = no transition effect)', loc='left')
+    for ax in axs[:2]:
         ps.log_or_linear(ax, np.concatenate([ln.get_ydata() for ln in ax.get_lines()]))
+    for ax in axs:
+        ps.flat_ylim(ax, np.concatenate([ln.get_ydata() for ln in ax.get_lines()] or [np.array([])]))
+    for ax in axs:
         ax.legend(fontsize=7, loc='upper right')
-    axs[1].set_xlabel(f'{"longitude [deg E]" if dim == "lon" else "latitude [deg N]"} (0.25-deg bins)')
+    axs[-1].set_xlabel(f'{"longitude [deg E]" if dim == "lon" else "latitude [deg N]"} (0.25-deg bins)')
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -150,7 +208,41 @@ def fig_sections(path, dss, labels, var, title, diverging):
     plt.close(fig)
 
 
-def summary_text(dss, labels, vary):
+def noise_text(dss, labels, refs):
+    lines = ['', '# grid-scale noise at mid-depth (noise_local = residual RMS / field RMS in the bin): fine and coarse '
+             'plateaus (medians), their h [km], the exponent p, the largest excess over the own expectation in the '
+             'frames and the band; with --ref: fine and coarse plateaus and the largest frame bin divided by the '
+             'uniform runs of the same scheme at the same h']
+    for tag in NOISE_TAGS:
+        rp = ref_points(refs, tag)
+        for d, lab in zip(dss, labels):
+            st = dict(zip([str(s) for s in d['noise_stat'].values],
+                          d['noise_mid'].values[[str(f) for f in d['noise_field'].values].index(tag)]))
+            row = f'noise_{tag:6s} {lab:>14s} ' + ' '.join(f'{k}={st[k]:.4g}' for k in st)
+            pts = rp.get(momadv(d))
+            if pts:
+                ax = d.attrs.get('noise_profile_axis', 'lon')
+                sfx = '_lat' if ax == 'lat' else ''
+                h, nl = d[f'h_km{sfx}'].values, d[f'noise_local_{tag}{sfx}'].values[mid(d)]
+                ref = ca.reference_expectation(h, pts)
+                for k in ('fine', 'coarse'):
+                    hk = st[f'h_{k}_km']
+                    if np.isfinite(hk):
+                        row += f'  {k}/uniform {st[k] / ca.reference_expectation(np.array([hk]), pts)[0]:.3g}'
+                x = d[ax].values
+                inside = np.zeros(x.size, bool)
+                for a, b in parse_strips(d.attrs.get(f'strips_{ax}', '')):
+                    inside |= (x >= a) & (x <= b)
+                if inside.any():
+                    row += f'  frames max/uniform {np.nanmax((nl / ref)[inside]):.3g}'
+            lines.append(row)
+    return lines
+
+
+NOISE_TAGS = ('wmean', 'wstd', 'wsnap')
+
+
+def summary_text(dss, labels, vary, refs=()):
     lines = [f'# compare_runs.py ({ca.code_version()}, {ca.now_utc()}); declared --vary: {list(vary) or "none"}']
     for d, lab in zip(dss, labels):
         lines.append(f'# {lab}: {d.attrs["run_dir"]}  git {d.attrs["run_git"]}  mesh {d.attrs.get("mesh_name")}  '
@@ -168,6 +260,10 @@ def summary_text(dss, labels, vary):
             row = f'{qq:16s} {r:7s} ' + ' '.join(f'{v:14.5g}' for v in vals)
             row += ''.join(f' {(v / vals[0]) if vals[0] else np.nan:14.4g}' for v in vals[1:])
             lines.append(row)
+    if all('noise_mid' in d for d in dss):
+        lines += noise_text(dss, labels, refs)
+    for r in refs:
+        lines.append(f'# reference: {r.attrs["run_dir"]}  mesh {r.attrs.get("mesh_name")}  momadv {momadv(r)}')
     return '\n'.join(lines) + '\n'
 
 
@@ -177,11 +273,14 @@ def main(argv=None):
     ap.add_argument('--outdir', required=True)
     ap.add_argument('--vary', action='append', default=[], help='run_config key(s) the comparison varies on purpose')
     ap.add_argument('--labels', help='comma-separated labels (default: run folder names)')
+    ap.add_argument('--ref', action='append', default=[],
+                    help='analysis of a uniform run (repeatable): the reference noise of its scheme (phys.momadv_opt)')
+    ap.add_argument('--no-figures', action='store_true', help='only the check and summary.txt')
     a = ap.parse_args(argv)
     xr = need_xarray()
     if len(a.files) < 2:
         ap.error('need at least two analyses')
-    dss = [xr.open_dataset(f) for f in a.files]
+    dss = [load(xr, f) for f in a.files]
     labels = a.labels.split(',') if a.labels else [os.path.basename(d.attrs['run_dir']) for d in dss]
     if len(labels) != len(dss):
         ap.error('one label per file')
@@ -190,15 +289,27 @@ def main(argv=None):
         print(f'compare_runs: REFUSED: the same run twice ({real})')
         return 1
     probs = check(dss, labels, a.vary)
+    refs = [load(xr, f) for f in a.ref]
+    for f, r in zip(a.ref, refs):
+        if r.attrs.get('mesh_kind') != 'uniform':
+            probs.append(f'--ref {f}: not a uniform mesh ({r.attrs.get("mesh_kind")})')
+        probs += [f'--ref {os.path.basename(f)}: {p}' for p in check([dss[0], r], [labels[0], 'ref'], a.vary)
+                  if not p.startswith('analysis regions_def') and not p.startswith('  to compare')]
     if probs:
         print('compare_runs: REFUSED: the runs differ in more than the declared knobs:')
         for p in probs:
             print('  ' + p)
         return 1
-    import plotstyle as ps
-    ps.setup()
     os.makedirs(a.outdir, exist_ok=True)
     o = lambda n: os.path.join(a.outdir, n)          # noqa: E731
+    if a.no_figures:
+        txt = summary_text(dss, labels, a.vary, refs)
+        with open(o('summary.txt'), 'w') as f:
+            f.write(txt)
+        print(txt)
+        return 0
+    import plotstyle as ps
+    ps.setup()
     head = ' vs '.join(labels) + f', years {dss[0].attrs["window_years"]}'
     fig_profiles(o('std_ssh.png'), dss, labels, [('std_ssh', 'std(SSH)')], f'std(SSH): {head}')
     for v, nm in (('eke', 'EKE'), ('std_T', 'std(T)'), ('std_w', 'std(w)'), ('std_zeta', 'std(zeta)')):
@@ -213,17 +324,19 @@ def main(argv=None):
     fig_profiles(o('mean_u.png'), dss, labels,
                  [('mean_u_surf', 'time-mean zonal velocity at the surface'),
                   ('mean_u_mid', 'time-mean zonal velocity at mid-depth')], f'mean flow: {head}')
-    fig_profiles(o('resolution.png'), dss, labels, [('h_km', 'mean distance to the edge neighbours')],
-                 f'mesh resolution: {head}')
+    fig_profiles(o('resolution.png'), dss, labels,
+                 [('h_km', 'mean distance to the edge neighbours'),
+                  ('base_eddy_noise', 'noise metric of an analytic eddy-scale field (a mesh property, not a threshold)')],
+                 f'mesh resolution: {head}', logy=True)
     for tag, desc in (('wmean', 'time-mean w'), ('wstd', 'std(w)'), ('wsnap', 'w snapshots')):
         if all(f'noise_{tag}' in d for d in dss):
-            fig_noise(o(f'noise_{tag}.png'), dss, labels, tag, desc)
+            fig_noise(o(f'noise_{tag}.png'), dss, labels, tag, desc, refs=refs)
             if any(parse_strips(d.attrs.get('strips_lat', '')) for d in dss):
-                fig_noise(o(f'noise_{tag}_lat.png'), dss, labels, tag, desc, 'lat')
+                fig_noise(o(f'noise_{tag}_lat.png'), dss, labels, tag, desc, 'lat', refs=refs)
     fig_sections(o('section_R_ref.png'), dss, labels, 'R_ref', f'R_ref (lon, depth) [W/m3]: {head}', True)
     fig_sections(o('section_std_w.png'), dss, labels, 'std_w', f'std(w) (lon, depth) [m/s]: {head}', False)
     fig_sections(o('section_eke.png'), dss, labels, 'eke', f'EKE (lon, depth) [m2/s2]: {head}', False)
-    txt = summary_text(dss, labels, a.vary)
+    txt = summary_text(dss, labels, a.vary, refs)
     with open(o('summary.txt'), 'w') as f:
         f.write(txt)
     print(txt)

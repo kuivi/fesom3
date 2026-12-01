@@ -224,11 +224,19 @@ T=tools/channel/analysis                          # from the repository root
 P=/work/ab0995/a270126/projects/fesom3            # runs/, meshes/, analysis/ of the project
 # one run -> <outdir>/<name>_y2-5.nc and <name>_y2-5_maps.png (all launches of the run are read)
 python3 $T/analyse_run.py $P/runs/e0_q12_m1 --years 2-5 --outdir $P/analysis/e0
-#   --years 1 for a one-year run; --allow-partial-window for a shorter one (the covered days are recorded);
-#   --no-snapshots / --snap-stride N / --no-maps; --fine-lon A B / --fine-lat A B override meta.txt
-# several runs: refuses unless the run_configs differ only as declared, then figures + summary.txt
-python3 $T/compare_runs.py $P/analysis/e0/e0_q12_m1_y2-5.nc $P/analysis/e0/e0_q12_m2_y2-5.nc \
-        --vary momadv --labels vinv,flux --outdir $P/analysis/e0/cmp_q12
+#   --years counts absolute model years (the cold start begins year 1): --years 1 for a one-year run;
+#   --allow-partial-window for a shorter one (the covered days are recorded and noted);
+#   --no-snapshots / --snap-stride N / --no-maps; --fine-lon A B / --fine-lat A B override meta.txt;
+#   --regions-from MESH_DIR: fine / coarse parts and frames from another mesh's meta.txt;
+#   --allow-mixed-git: accept resumed launches built from another commit
+# a uniform reference run measured over the strips of a transition mesh (same latitudes as E1 C1):
+python3 $T/analyse_run.py $P/runs/e0_q12_m1 --years 2-5 --outdir $P/analysis/e0/c1regions \
+        --regions-from $P/meshes/ch385_zonal_off
+# several runs: refuses unless runs and analyses differ only as declared, then figures + summary.txt;
+# --ref: uniform runs (any scheme) as the reference noise of their scheme; --no-figures: summary only
+python3 $T/compare_runs.py $P/analysis/e1/e1_off_m1_y2-5.nc $P/analysis/e1/e1_cen_m1_y2-5.nc \
+        --ref $P/analysis/e0/e0_q12_m1_y2-5.nc --ref $P/analysis/e0/e0_q4_m1_y2-5.nc \
+        --labels off,centroid --outdir $P/analysis/e1/cmp_m1
 # the noise metric on analytic smooth fields of a mesh (no run needed) -> baseline_<mesh>.nc + table
 python3 $T/noise_baseline.py $P/meshes/uni_q12 $P/meshes/ch40_merid_off --outdir $P/analysis/baseline --plot
 # tests (synthetic stores with known answers) and the mutation check
@@ -238,15 +246,18 @@ python3 $T/tests/mutants.py --full --jobs 4
 
 **What `analyse_run.py` reads and checks.** `run_config.txt` and every `run_config_r<tag>.txt` (all
 launches must share the cold-start config except `run.*`, `out.*`, `time.start_clock`,
-`time.nsteps`; relative paths in it are taken against the run folder); the 14 moments of
+`time.nsteps`, `grid.cyclic_source`, and must share `run.git` unless `--allow-mixed-git`; relative
+paths in it are taken against the run folder); the 14 moments of
 `out_means*/` (float64 only: a float32 moment store is refused), the `w` snapshots of `out_snap*/`,
 `fesom.mesh.diag.zarr` (areas, edges, levels as the model computed them) and the mesh's `meta.txt`
 (fine part, transition frames). Each launch must hold the records its clock gives; records of a
-launch that died after the next launch's start are dropped as superseded (noted); a window the
+launch that died after the next launch's start are dropped as superseded (noted); the last launch
+may not have written a store yet (noted), an earlier one must have (refused otherwise); a window the
 records do not cover is refused. Store lon/lat must match the mesh (element centroids as FESOM3
 computes them).
 
-**Window and moments.** Years `--years` (default 2-5) of model time; the yearly records in it are
+**Window and moments.** Years `--years` (default 2-5) of model time, counted as the model clock
+counts them (year 1 = the first year after the cold start); the yearly records in it are
 combined with weights = days, first the moments, then `Var = <x^2> - <x>^2`. Negative variances
 are clipped at 0 and counted (`negative_variances`; more than 1e-8 of `<x^2>` is noted: not roundoff).
 
@@ -255,6 +266,13 @@ are clipped at 0 and counted (`negative_variances`; more than 1e-8 of `<x^2>` is
 (distance to each wall `grid.lat_s/_n` at least `relax.width_deg`, where the relaxation rate is 0).
 Nodes weigh with their nodal area at the level, elements with their area. A std profile is the bin
 mean of the point std (as DW15 Fig. 3), not the square root of a binned variance.
+A point within 1e-7 bin widths of a bin edge goes into the bin east (north) of the edge: mesh columns
+on the 0.25-deg edges (all of uni_q4, every third uni_q12 column, the ORCA025 nodes of the meshom
+meshes) are stored with a +-1e-14 roundoff and otherwise fall into either bin at random (without
+this rule: 0 to 2 columns per uni_q4 bin, profiles off by up to 6 % (std SSH) and more). The bins stay on
+the 0.25-deg grid, so the meshom frame coordinates (5.75, 9.0, 31.0, 34.25) are bin edges; a uni_q4
+node profile sits 0.125 deg west of the bin centre (its column is the west edge). The fine / coarse
+limits take a 1e-9 deg slack for the same reason.
 
 **Variables of the run netCDF** (dims `lon`, `lat`, `nz1` = layer middles, `nz` = levels; depths
 positive down):
@@ -269,25 +287,37 @@ positive down):
 | `*_vint` | vertical integral of R [W/m2] |
 | `mean_u` | time-mean zonal velocity (the jet) |
 | `<q>_surf`, `<q>_mid` | the sections at the surface (layer 0 at 5 m; for w the level at 10 m: w at 0 m is the free-surface motion in linfs) and at mid-depth (the layer / level nearest half the bottom depth); the depth is in the attribute `depth` |
-| `noise_<f>`, `noise_rel_<f>` (`nz`, `lon`), `*_lat` (`nz`, `lat`) | grid-scale noise of f = `wmean` (time-mean w), `wstd` (std(w)), `wsnap` (w in every snapshot of the window, RMS over time): residual r_i = f_i - (area-weighted mean of i's edge neighbours), RMS per bin, divided by the RMS of f in the fine part (`noise`) or by the RMS of r there (`noise_rel`, 1 in the fine part). A divisor of 0 (e.g. w at the bottom level) gives a missing value, never a division |
+| `noise_<f>`, `noise_rel_<f>`, `noise_local_<f>` (`nz`, `lon`), `*_lat` (`nz`, `lat`) | grid-scale noise of f = `wmean` (time-mean w), `wstd` (std(w)), `wsnap` (w in every snapshot of the window, RMS over time): residual r_i = f_i - (area-weighted mean of i's edge neighbours), RMS per bin, divided by the RMS of f in the fine part (`noise`), by the RMS of r there (`noise_rel`, 1 in the fine part), or by the RMS of f in the same bin (`noise_local`: the share of grid-scale content in the local field, comparable between meshes and runs). A divisor of 0 (e.g. w at the bottom level) gives a missing value, never a division |
+| `noise_expect_<f>`, `noise_excess_<f>` (and `*_lat`) | the expected `noise_local` without a transition effect: the power law n_f (h/h_f)^p through the run's own fine and coarse plateaus (medians over the fine / coarse bins, h = `h_km`), evaluated at each bin's h; on a mesh without frames the fine plateau. `noise_excess` = `noise_local` / `noise_expect` (1 = as expected) |
+| `noise_mid` (`noise_field`, `noise_stat`) | at mid-depth along the axis across the frames (`noise_profile_axis`: lat for the zonal mesh): `fine`, `coarse` (plateaus of `noise_local`), `h_fine_km`, `h_coarse_km`, `exponent` (p), `frames_max_excess` (largest `noise_excess` in a frame bin), `band_max_excess` |
 | `rms_resid_<f>`, `rms_field_fine_<f>`, `rms_resid_fine_<f>` | the dimensional parts of the noise ratios [m/s] |
-| `base_eddy_noise(_rel)`, `base_affx_steps`, `base_affy_steps`, `h_km` (and `*_lat`) | the mesh's own baseline (as `noise_baseline.py`): see below; `h_km` = mean distance to the edge neighbours |
-| `summary` (`quantity`, `region`) | area means over the band, the fine part and the coarse part (meshom meshes) |
+| `base_eddy_noise(_rel)`, `base_affx_steps`, `base_affy_steps`, `h_km` (and `*_lat`) | the mesh's analytic baseline (as `noise_baseline.py`, a mesh property, not a threshold): see below; `h_km` = mean distance to the edge neighbours |
+| `summary` (`quantity`, `region`) | area means over the band, the fine part, the coarse part and the frames with their margins (meshom meshes, or `--regions-from`) |
 
-Global attributes: `run_dir`, `run_git` (every launch's `run.git`), `segments`, `window_*`,
-`window_records` (each record and its weight), `snapshots_w`, `input_stores` (every store used),
-`mesh_*`, `strips_lon/_lat` (the transition frames from meta.txt), `fine_region`, constants (`g`,
+Global attributes: `run_dir`, `run_git` (every launch's `run.git`), `run_git_mixed_allowed`,
+`segments`, `window_*`, `window_records` (each record and its weight), `snapshots_w`, `snapshots_n`,
+`snapshots_stride`, `input_stores` (every store used), `mesh_*`, `regions_from`, `regions_def` (the
+fine / coarse definition: equal text = same regions), `strips_lon/_lat` (the transition frames),
+`fine_region`, `coarse_region`, `frames_region` (point counts), `noise_profile_axis`, constants (`g`,
 `rho0`, `eos_alpha`, `eos_tref`), levels used, `negative_variances`, `notes`, the full cold-start
 `run_config`, `analysis_code` (git describe of the analysis code), `created`, `command`.
 
 **Fine part.** Uniform meshes: the whole band. meshom meshes: the fine box of meta.txt
 ("fine box (ORCA12): 9.000 - 31.000 E", or "fine part (ORCA12) north of ... N" for the zonal mesh)
 shrunk by `--fine-margin` (1 deg) away from the frames. Coarse part: outside the frames by the same
-margin.
+margin. Frames: the rest of the band (frames and margins). The zonal mesh's fine part is a latitude
+strip (39.8-43.4 N), and statistics of a uniform run differ between that strip and the whole band
+(e0_q4: std SSH x1.14, std w x1.15): to compare C1 with a uniform run, analyse the uniform run with
+`--regions-from meshes/ch385_zonal_off` (same strips, same normalisation); `compare_runs.py`
+refuses analyses with different `regions_def`.
 
-**Baseline (`noise_baseline.py`, also stored with every run).** On an irregular mesh the residual is
-not 0 even for smooth fields, so a transition peak of a run counts as noise only where it stands
-clearly above its mesh's baseline. Fields: `eddy` = the four products cos/sin(2 pi k lon/L) x
+**Baseline (`noise_baseline.py`, also stored with every run): a mesh property, not the threshold.**
+It describes the mesh: how far its stencil is from symmetric and how well an eddy-scale field is
+resolved. The analytic eddy value scales as h^2 (0.0086 -> 0.076 from q12 to q4, x8.9) while real runs
+scale much more weakly (flux form 0.055 -> 0.20, x3.7) and sit 2.6-6.4 times above it, so a frame excess
+of 2.4 can stay below the analytic curve. A transition is judged by `noise_excess` (the run's own
+plateaus, interpolated by h across the frame) and against uniform runs of the same scheme
+(`compare_runs.py --ref`). Fields: `eddy` = the four products cos/sin(2 pi k lon/L) x
 cos/sin(2 pi (lat - lat_mid)/lam), k = round(L / 4 deg), lam = (L/k) cos(lat_mid) (isotropic eddies of
 the most unstable scale; the four together make the profile independent of the phase), normalised as
 the run's metric; `affx`, `affy` = affine fields in x and y: residual / (|grad| h) = the offset of the
@@ -297,20 +327,29 @@ area-weighted neighbour centroid from the node in grid steps (0 on a mesh symmet
 `affy` is ~1e-3 (Mercator rows). The meshom frames reach 0.1 (off) and 0.14 (centroid) grid steps
 in `affx`.
 
-**`compare_runs.py`.** Refuses (exit 1, every difference listed) unless the analyses share the
-window, bin and relaxation width, and the cold-start run_configs differ only in `run.*`, `out.*`,
-`mesh.*`, `time.nsteps`, `time.run_length` and the `--vary` keys (`momadv` = `phys.momadv_opt`,
-`cyclic` = `grid.cyclic_deg` + `ic.pert_period_deg`, `dt`, `ale`, any key, or a prefix ending in `.`).
+**`compare_runs.py`.** Refuses (exit 1, every difference listed) unless the analyses share the bin
+and relaxation widths, and, unless declared with `--vary <group>`, the window and its covered days
+(`window`), `regions_def` (`regions`), the snapshot count and stride (`snapshots`), `eddy_k`
+(`eddy`) and `run_git` of every launch (`git`); and the cold-start run_configs differ only in
+`run.*`, `out.*`, `mesh.*`, `time.nsteps`, `time.run_length`, `grid.cyclic_source` and the `--vary`
+keys (`momadv` = `phys.momadv_opt`, `cyclic` = `grid.cyclic_deg` + `ic.pert_period_deg`, `dt`, `ale`,
+any key, or a prefix ending in `.`). `--ref` analyses (uniform meshes, the same check) give each
+scheme's reference: the power law through their (h, fine plateau of `noise_local`) points.
 Figures (runs overlaid, transition frames shaded): `std_ssh`, `eke`, `std_T`, `std_w`, `std_zeta`
 (surface and mid-depth), `conversion` (R_ref, R_eddy, R_diff vertical integrals), `mean_u`,
-`resolution` (h), `noise_<f>` (mid-depth; the lower panel shows `noise_rel` with the mesh baseline
-dotted; `_lat` versions when a mesh has a zonal frame), sections `section_R_ref`, `section_std_w`,
-`section_eke`; `summary.txt` = the `summary` table of every run and the ratios to the first.
+`resolution` (h and the analytic eddy baseline), `noise_<f>` (mid-depth: `noise`; `noise_local`
+with the own expectation dotted and the uniform-run reference dash-dot; `noise_excess`; `_lat`
+versions when a mesh has a zonal frame), sections `section_R_ref`, `section_std_w`, `section_eke`;
+`summary.txt` = the `summary` table of every run with the ratios to the first, and the `noise_mid`
+table (with `--ref`: plateaus and the largest frame bin divided by the uniform-run reference).
 
 **Reading the noise numbers.** Time means smooth transient grid-scale patterns away: `noise_wsnap`
 (snapshots) is the sensitive one. V5 (uni_q12, year 1): at 795 m `noise_wsnap` = 0.45 with vinv,
-0.055 with the flux form (the eddy baseline is 0.0086), from packets of short w stripes in the vinv
-run (`/work/ab0995/a270126/projects/fesom3/analysis/v5/zoom_w_last_snapshot.png`).
+0.055 with the flux form, from packets of short w stripes in the vinv run
+(`/work/ab0995/a270126/projects/fesom3/analysis/v5/zoom_w_last_snapshot.png`); E0 uni_q4 (years 2-5):
+0.15 vinv, 0.20 flux, no stripes. For a transition run: `noise_mid` `frames_max_excess` (1 = the
+frame behaves like the interpolation between its own plateaus) and, with `--ref`, the plateaus
+against uniform runs of the same scheme.
 
 **Cost.** One q12 year (110k nodes, 73 snapshots): ~25 s and 1.2 GB on a login node; the snapshot
 loop dominates and grows with the window (`--snap-stride` thins it). A 5-year run on a 170k-node mesh

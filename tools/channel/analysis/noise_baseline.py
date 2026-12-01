@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""The grid-scale noise metric on analytic smooth fields, per mesh: the baseline a
-run's noise profile is read against. Needs no run: the mesh folder (nod2d.out, elem2d.out,
-edges.out, nlvls.out, zbar.txt, meta.txt, ini_*/namelist.config).
+"""The grid-scale noise metric on analytic smooth fields, per mesh: a property of the
+mesh (how far its stencil is from symmetric, how an eddy-scale field resolves), NOT the threshold a
+run is judged by. The analytic eddy value scales as h^2 while real runs scale much more weakly (q12 ->
+q4: x8.9 vs x3.7 for the flux form), so a run is judged against its own fine and coarse plateaus and
+against uniform runs of the same scheme (analyse_run.py noise_expect / noise_excess, compare_runs.py
+--ref). Needs no run: the mesh folder (nod2d.out, elem2d.out, edges.out, nlvls.out, zbar.txt,
+meta.txt, ini_*/namelist.config).
 
     module load python3; export PYTHONNOUSERSITE=1
     python3 tools/channel/analysis/noise_baseline.py <mesh_dir>... --outdir DIR [--plot]

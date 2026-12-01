@@ -25,6 +25,9 @@ ANALYSIS = os.path.dirname(HERE)
 VERIFY = os.path.join(os.path.dirname(ANALYSIS), 'verify')
 CA = 'chan_analysis.py'
 AR = 'analyse_run.py'
+CR = 'compare_runs.py'
+E2E = 'test_end_to_end_synthetic_run'
+REF = 'test_compare_runs_reference_runs'
 
 # (id, file, old, new, the tests it must break)
 MUTANTS = [
@@ -71,8 +74,8 @@ MUTANTS = [
     ('meta_frames', CA, r"m = re.search(rf'^frames \(", r"m = re.search(rf'^frame \(", ['test_parse_meta_formats']),
     ('meta_zonal', CA, "out['fine_lat'] = (x, 90.0) if m.group(1) == 'north' else (-90.0, x)",
      "out['fine_lat'] = (-90.0, x)", ['test_parse_meta_formats']),
-    ('fine_margin', CA, 'm &= (lon_w >= flon[0] + margin) & (lon_w <= flon[1] - margin)',
-     'm &= (lon_w >= flon[0]) & (lon_w <= flon[1])', ['test_fine_and_coarse_masks']),
+    ('fine_margin', CA, 'm &= (lon_w >= flon[0] + margin - t) & (lon_w <= flon[1] - margin + t)',
+     'm &= (lon_w >= flon[0] - t) & (lon_w <= flon[1] + t)', ['test_fine_and_coarse_masks']),
     ('compare_free', CA, "COMPARE_FREE_PREFIX = ('run.', 'out.', 'mesh.')",
      "COMPARE_FREE_PREFIX = ('run.', 'out.', 'mesh.', 'phys.')", ['test_comparison_check']),
     ('segment_check', CA, '        if bad:\n            raise AnalysisError(f\'{s["config_file"]} differs',
@@ -92,6 +95,65 @@ MUTANTS = [
      "        print(f'analyse_run: REFUSED {a.run_dir}: {e}')\n        return 0", ['test_window_not_in_run_refused']),
     ('mesh_area_metric', CA, 'area = sarea * np.cos(np.radians(cy)) * np.radians(1.0) ** 2 * r_earth ** 2',
      'area = sarea * np.radians(1.0) ** 2 * r_earth ** 2', ['test_mesh_files_reproduce_the_model_areas']),
+    # mutants that passed the earlier tests
+    ('dz_sign', AR, 'dz = mesh.zbar[:-1] - mesh.zbar[1:]', 'dz = mesh.zbar[1:] - mesh.zbar[:-1]', [E2E]),
+    ('node_weights', AR, 'wl = mesh.nod_area_lev[:nl - 1]', 'wl = np.ones_like(mesh.nod_area_lev[:nl - 1])', [E2E]),
+    ('elem_weights', AR, 'we = mesh.elem_area', 'we = np.ones_like(mesh.elem_area)', [E2E]),
+    ('snap_field', AR, 's_r2 += r * r', 's_r2 += f * f', [E2E]),
+    ('mid_level', AR, 'surf_level=1, mid_level=int(np.argmin(np.abs(-mesh.zbar - d / 2))))',
+     'surf_level=1, mid_level=0)', [E2E]),
+    ('rho0', AR, "rho0, alpha = float(cfg['eos.density_0']), float(cfg['eos.alpha'])",
+     "rho0, alpha = 1025.0, float(cfg['eos.alpha'])", [E2E]),
+    ('wmean_field', AR, "for tag, f, desc in (('wmean', M['w'], 'time-mean w'), ('wstd', std_w, 'std(w)')):",
+     "for tag, f, desc in (('wmean', M['wmid'], 'time-mean w'), ('wstd', std_w, 'std(w)')):", [E2E]),
+    # bins, noise expectation, comparison checks
+    ('bin_snap', CA, 'q = np.where(np.abs(q - qr) < EDGE_TOL, qr, q)', 'q = q',
+     ['test_bins_put_points_on_an_edge_into_the_bin_east_of_it', E2E]),
+    ('bin_period_edge', CA, 'i = np.mod(i, self.n)                     # the edge at the period is the edge at 0',
+     'i = np.minimum(i, self.n - 1)', ['test_bins_put_points_on_an_edge_into_the_bin_east_of_it']),
+    ('mask_tol', CA, 'MASK_TOL = 1e-9 ', 'MASK_TOL = 0.0 ', ['test_fine_and_coarse_masks_on_their_edges']),
+    ('frames_region', CA, '    return band & ~fine & ~coarse', '    return band & ~fine',
+     ['test_regions_from_another_mesh']),
+    ('regions_from', AR, '        rmeta = ca.read_meta(regions_from)', '        rmeta = meta',
+     ['test_regions_from_another_mesh']),
+    ('bin_classes', CA, 'fb = (n > 0) & (nf == n)', 'fb = (n > 0) & (nf > 0)',
+     ['test_bin_classes_mixed_bins_are_frame_bins']),
+    ('noise_local', CA, 'noise_local=safe_ratio(rms_resid, np.sqrt(bin_mean(f2, weights, idx, nbins))))',
+     'noise_local=safe_ratio(rms_resid, rms_field_fine[:, None]))', [E2E]),
+    ('plateau_p', CA, 'np.log(nc / nf) / np.log(hc / hf), np.nan)', 'np.log(nc / nf) / np.log(hc), np.nan)',
+     ['test_plateau_expectation_follows_the_local_resolution', 'test_regions_from_another_mesh']),
+    ('plateau_uniform', CA, 'expect = np.broadcast_to(nf[..., None], noise.shape).copy()',
+     'expect = np.broadcast_to(np.nanmean(noise, axis=-1)[..., None], noise.shape).copy()',
+     ['test_plateau_expectation_follows_the_local_resolution', E2E]),
+    ('ref_piecewise', CA, 'k = np.clip(np.searchsorted(hs, x) - 1, 0, len(pts) - 2)', 'k = np.zeros(x.shape, int)',
+     ['test_reference_expectation_through_uniform_runs']),
+    ('seg_git', CA, "if not allow_mixed_git and s['cfg'].get('run.git') != segs[0]['cfg'].get('run.git'):",
+     'if False:', ['test_resumed_launch_from_another_commit_refused']),
+    ('seg_cyclic_free', CA, "SEGMENT_FREE_KEYS = ('time.start_clock', 'time.nsteps', 'grid.cyclic_source')",
+     "SEGMENT_FREE_KEYS = ('time.start_clock', 'time.nsteps')", ['test_resumed_launch_from_another_commit_refused']),
+    ('cmp_cyclic_free', CA, "COMPARE_FREE_KEYS = ('time.nsteps', 'time.run_length', 'grid.cyclic_source')",
+     "COMPARE_FREE_KEYS = ('time.nsteps', 'time.run_length')",
+     ['test_comparison_check', 'test_compare_runs_accepts_the_declared_knob',
+      'test_compare_runs_free_keys_and_same_run']),
+    ('missing_store', CA, '    except FileNotFoundError:\n        s = segs[k]', '    except KeyError:\n        s = segs[k]',
+     ['test_launch_without_stores']),
+    ('cmp_window', CR, "'window': ('window_years', 'window_days_covered'),", "'window': ('window_years',),",
+     ['test_compare_runs_refuses_undeclared_differences']),
+    ('cmp_regions', CR, "'regions': ('regions_def',),", "'regions': (),",
+     ['test_compare_runs_refuses_undeclared_differences']),
+    ('cmp_snapshots', CR, "'snapshots': ('snapshots_n', 'snapshots_stride'),", "'snapshots': ('snapshots_n',),",
+     ['test_compare_runs_refuses_undeclared_differences']),
+    ('cmp_eddy', CR, "'eddy': ('eddy_k',),", "'eddy': (),", ['test_compare_runs_refuses_undeclared_differences']),
+    ('cmp_git', CR, "'git': ('run_git',),", "'git': (),", ['test_compare_runs_refuses_undeclared_differences']),
+    ('cmp_same_run', CR, '    if len(set(real)) != len(real):', '    if False:',
+     ['test_compare_runs_free_keys_and_same_run']),
+    ('ref_ratio', CR, "row += f'  {k}/uniform {st[k] / ca.reference_expectation(np.array([hk]), pts)[0]:.3g}'",
+     "row += f'  {k}/uniform {st[k]:.3g}'", [REF]),
+    ('ref_scheme', CR, '            pts = rp.get(momadv(d))', '            pts = next(iter(rp.values()), None)', [REF]),
+    ('ref_uniform', CR, "        if r.attrs.get('mesh_kind') != 'uniform':", '        if False:', [REF]),
+    ('flat_ylim', 'plotstyle.py', '        ax.set_ylim(c - 0.1 * mag, c + 0.1 * mag)', '        pass',
+     ['test_flat_profile_is_not_zoomed_into_roundoff']),
+    ('ref_check', CR, "for p in check([dss[0], r], [labels[0], 'ref'], a.vary)", 'for p in []', [REF]),
 ]
 
 

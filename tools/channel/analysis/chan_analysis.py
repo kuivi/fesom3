@@ -42,11 +42,15 @@ YEAR = cc.YEAR
 TOL_T = 0.5                 # [s] tolerance when comparing absolute times
 SEG_FILE = re.compile(r'^run_config(?:_r(\d{4}\.\d{3}\.\d{5}))?\.txt$')
 # run_config keys that may differ between the launches of ONE run
+# (run.git is checked separately: find_segments refuses launches of other commits unless allowed)
 SEGMENT_FREE_PREFIX = ('run.', 'out.')
-SEGMENT_FREE_KEYS = ('time.start_clock', 'time.nsteps')
+SEGMENT_FREE_KEYS = ('time.start_clock', 'time.nsteps', 'grid.cyclic_source')
 # run_config keys that may differ between the runs of a comparison without being declared
+# (grid.cyclic_source: which partition namelists gave the period, provenance only)
 COMPARE_FREE_PREFIX = ('run.', 'out.', 'mesh.')
-COMPARE_FREE_KEYS = ('time.nsteps', 'time.run_length')
+COMPARE_FREE_KEYS = ('time.nsteps', 'time.run_length', 'grid.cyclic_source')
+EDGE_TOL = 1e-7             # [bin widths] a point this close to a bin edge counts as on it
+MASK_TOL = 1e-9             # [deg] slack of the fine / coarse region limits (stored coordinates: +-1e-14)
 # shorthand names for compare_runs.py --vary
 VARY_ALIASES = {
     'momadv': ('phys.momadv_opt',),
@@ -176,7 +180,11 @@ def wrap_diff(d, period):
 
 class Bins:
     """Bins of width `width` over [x0, x1) (longitudes: x0 = 0, x1 = period, wrapped; latitudes:
-    not wrapped). The last bin is narrower when the range is not a whole number of bins."""
+    not wrapped). The last bin is narrower when the range is not a whole number of bins.
+    A point within EDGE_TOL bin widths of an edge counts as on the edge and goes into the bin east
+    (north) of it: mesh columns that lie on the 0.25-deg edges (all of uni_q4, every third uni_q12
+    column, the ORCA025 nodes of the meshom meshes) are stored with a +-1e-14 roundoff and would
+    otherwise fall into either bin at random."""
 
     def __init__(self, x0, x1, width=0.25, period=None):
         self.x0, self.x1, self.width, self.period = float(x0), float(x1), float(width), period
@@ -192,9 +200,16 @@ class Bins:
         x = np.asarray(x, dtype=np.float64)
         if self.period is not None:
             x = self.x0 + wrap_lon(x - self.x0, self.period)
-        i = np.floor((x - self.x0) / self.width).astype(np.int64)
+        q = (x - self.x0) / self.width
+        qr = np.round(q)
+        q = np.where(np.abs(q - qr) < EDGE_TOL, qr, q)
+        i = np.floor(q).astype(np.int64)
+        if self.period is not None:
+            i = np.mod(i, self.n)                     # the edge at the period is the edge at 0
+            return i
+        out = (i < 0) | (x >= self.x1) | (i >= self.n)
         i = np.minimum(i, self.n - 1)
-        i[(x < self.x0) | (x >= self.x1)] = -1
+        i[out] = -1
         return i
 
 
@@ -438,36 +453,71 @@ def fine_mask(lon_w, lat, meta, band, margin=1.0, fine_lon=None, fine_lat=None):
     """True in the uniform fine part, inside the band: uniform meshes everywhere; meshom meshes the
     fine box (meta.txt) shrunk by `margin` deg on each side that borders a frame, so the residual
     stencil and the adjustment next to the frame stay out. fine_lon / fine_lat override meta."""
-    flon = fine_lon if fine_lon is not None else meta.get('fine_lon')
-    flat = fine_lat if fine_lat is not None else meta.get('fine_lat')
-    if fine_lon is None and fine_lat is None and meta.get('kind') == 'unknown':
-        raise AnalysisError('the mesh has no meta.txt that names its fine part: give --fine-lon/--fine-lat')
+    flon, flat = fine_limits(meta, fine_lon, fine_lat)
     m = band.copy()
+    t = MASK_TOL
     if flon is not None:
-        m &= (lon_w >= flon[0] + margin) & (lon_w <= flon[1] - margin)
+        m &= (lon_w >= flon[0] + margin - t) & (lon_w <= flon[1] - margin + t)
     if flat is not None:
         lo = flat[0] + margin if flat[0] > -90 else -90.0
         hi = flat[1] - margin if flat[1] < 90 else 90.0
-        m &= (lat >= lo) & (lat <= hi)
+        m &= (lat >= lo - t) & (lat <= hi + t)
     if not np.any(m):
         raise AnalysisError('the fine part (with its margin) holds no point of the band')
     return m
 
 
-def coarse_mask(lon_w, lat, meta, band, margin=1.0):
-    """True in the coarse part (meshom meshes: outside the fine box and the frames, by `margin`);
-    None for a uniform or unknown mesh."""
+def fine_limits(meta, fine_lon=None, fine_lat=None):
+    """(lon limits, lat limits) of the fine part before the margin; overrides first"""
+    flon = fine_lon if fine_lon is not None else meta.get('fine_lon')
+    flat = fine_lat if fine_lat is not None else meta.get('fine_lat')
+    if fine_lon is None and fine_lat is None and meta.get('kind') == 'unknown':
+        raise AnalysisError('the mesh has no meta.txt that names its fine part: give --fine-lon/--fine-lat')
+    return (tuple(flon) if flon is not None else None), (tuple(flat) if flat is not None else None)
+
+
+def coarse_limits(meta, margin=1.0):
+    """text of the coarse part's definition (outside the frames by the margin); 'none' if no frames"""
     k = meta.get('kind')
     if k == 'merid':
         lo = min(a for a, _ in meta['strips_lon']) - margin
         hi = max(b for _, b in meta['strips_lon']) + margin
-        return band & ((lon_w < lo) | (lon_w > hi))
+        return f'lon outside ({lo:g}, {hi:g})'
+    if k == 'zonal':
+        a, b = meta['strips_lat'][0]
+        return f'lat <= {a - margin:g}' if meta['fine_lat'][0] > -90 else f'lat >= {b + margin:g}'
+    return 'none'
+
+
+def regions_def(meta, margin=1.0, fine_lon=None, fine_lat=None):
+    """the definition of the fine and coarse parts (no point counts): equal text = same regions"""
+    flon, flat = fine_limits(meta, fine_lon, fine_lat)
+    return f'fine lon {flon} lat {flat}; coarse {coarse_limits(meta, margin)}; margin {margin:g}'
+
+
+def coarse_mask(lon_w, lat, meta, band, margin=1.0):
+    """True in the coarse part (meshom meshes: outside the fine box and the frames, by `margin`,
+    points on the limit included); None for a uniform or unknown mesh."""
+    k = meta.get('kind')
+    t = MASK_TOL
+    if k == 'merid':
+        lo = min(a for a, _ in meta['strips_lon']) - margin
+        hi = max(b for _, b in meta['strips_lon']) + margin
+        return band & ((lon_w <= lo + t) | (lon_w >= hi - t))
     if k == 'zonal':
         a, b = meta['strips_lat'][0]
         if meta['fine_lat'][0] > -90:                       # fine north: coarse south of the frame
-            return band & (lat < a - margin)
-        return band & (lat > b + margin)
+            return band & (lat <= a - margin + t)
+        return band & (lat >= b + margin - t)
     return None
+
+
+def frames_mask(band, fine, coarse):
+    """the transition frames with their margins: band points neither fine nor coarse; None on a
+    mesh without frames"""
+    if coarse is None:
+        return None
+    return band & ~fine & ~coarse
 
 
 # ----------------------------------------------------------------------------------------------
@@ -539,7 +589,75 @@ def noise_from_squares(r2, f2, weights, idx, nbins, fine):
     rms_resid_fine = np.sqrt(region_mean(r2, weights, fine))
     return dict(rms_resid=rms_resid, rms_field_fine=rms_field_fine, rms_resid_fine=rms_resid_fine,
                 noise=safe_ratio(rms_resid, rms_field_fine[:, None]),
-                noise_rel=safe_ratio(rms_resid, rms_resid_fine[:, None]))
+                noise_rel=safe_ratio(rms_resid, rms_resid_fine[:, None]),
+                noise_local=safe_ratio(rms_resid, np.sqrt(bin_mean(f2, weights, idx, nbins))))
+
+
+def bin_classes(idx, nbins, fine, coarse):
+    """(fine bins, coarse bins, frame bins): bins whose points (idx >= 0) are all fine / all coarse /
+    the other bins that hold points (the frames and their margins)"""
+    ok = np.asarray(idx) >= 0
+    n = np.bincount(idx[ok], minlength=nbins)
+    nf = np.bincount(idx[ok & fine], minlength=nbins)
+    nc = np.bincount(idx[ok & coarse], minlength=nbins) if coarse is not None else np.zeros(nbins, int)
+    fb = (n > 0) & (nf == n)
+    cb = (n > 0) & (nc == n)
+    return fb, cb, (n > 0) & ~fb & ~cb
+
+
+def plateau_expectation(noise, h, fine_bins, coarse_bins):
+    """The noise a bin would have without a transition effect, from the run's own plateaus: the
+    power law n(h) = n_f (h / h_f)^p through the medians (h_f, n_f) over the fine bins and (h_c, n_c)
+    over the coarse bins (per level), evaluated at each bin's mean neighbour distance h. Without a
+    coarse part (uniform mesh) the fine plateau n_f. noise (..., nbins), h (nbins,).
+    Returns dict(expect, excess = noise / expect, exponent p, n_fine, n_coarse, h_fine, h_coarse)."""
+    noise = np.asarray(noise, dtype=np.float64)
+    h = np.asarray(h, dtype=np.float64)
+    lead = noise.shape[:-1]
+    nf = _nanmedian(noise[..., fine_bins])
+    hf = _nanmedian(h[fine_bins])
+    if coarse_bins is None or not np.any(coarse_bins):
+        nc = np.full(lead, np.nan)
+        hc = np.nan
+        p = np.full(lead, np.nan)
+        expect = np.broadcast_to(nf[..., None], noise.shape).copy()
+    else:
+        nc = _nanmedian(noise[..., coarse_bins])
+        hc = _nanmedian(h[coarse_bins])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            p = np.where((nf > 0) & (nc > 0) & (hc != hf), np.log(nc / nf) / np.log(hc / hf), np.nan)
+            expect = nf[..., None] * (h / hf) ** p[..., None]
+    return dict(expect=expect, excess=safe_ratio(noise, expect), exponent=p, n_fine=nf, n_coarse=nc,
+                h_fine=hf, h_coarse=hc)
+
+
+def _nanmedian(x):
+    """median over the last axis ignoring NaN; NaN (no warning) where nothing is finite"""
+    x = np.asarray(x, dtype=np.float64)
+    if x.shape[-1] == 0:
+        return np.full(x.shape[:-1], np.nan)
+    ok = np.isfinite(x).any(axis=-1)
+    out = np.full(x.shape[:-1], np.nan)
+    if np.any(ok):
+        out[ok] = np.nanmedian(x[ok], axis=-1)
+    return out
+
+
+def reference_expectation(h, ref_points):
+    """The noise uniform meshes of the same scheme give at resolution h: the power law through the
+    reference points [(h_k, n_k)] (uniform runs: mean neighbour distance, fine plateau), piecewise
+    between neighbouring points and extended with the end segments; one point: a constant."""
+    pts = sorted((float(a), float(b)) for a, b in ref_points)
+    h = np.asarray(h, dtype=np.float64)
+    if len(pts) == 1:
+        return np.full(h.shape, pts[0][1])
+    hs = np.log([p[0] for p in pts])
+    ns = np.log([p[1] for p in pts])
+    with np.errstate(invalid='ignore', divide='ignore'):
+        x = np.log(h)
+    k = np.clip(np.searchsorted(hs, x) - 1, 0, len(pts) - 2)
+    slope = (ns[k + 1] - ns[k]) / (hs[k + 1] - hs[k])
+    return np.exp(ns[k] + slope * (x - hs[k]))
 
 
 def safe_ratio(a, b):
@@ -640,11 +758,12 @@ def _differs(ca, cb, free_prefix, free_keys, extra=()):
     return out
 
 
-def find_segments(run_dir):
+def find_segments(run_dir, allow_mixed_git=False):
     """The launches of a run, in time order: [{config_file, cfg, tag, start, end, means, snap}].
     The first must be the cold start (run_config.txt), the others resumed launches whose tag equals
     their start clock; every launch must share the run_config of the first except run.*, out.*,
-    time.start_clock and time.nsteps; a launch must start where the previous one ended or earlier
+    time.start_clock, time.nsteps and grid.cyclic_source, and run.git unless allow_mixed_git (a
+    resumed launch from another commit); a launch must start where the previous one ended or earlier
     (a launch that died is superseded from the next launch's start on)."""
     segs = []
     for fn in sorted(os.listdir(run_dir)):
@@ -671,9 +790,12 @@ def find_segments(run_dir):
         if s['tag'] != s['cfg']['run.segment_start']:
             raise AnalysisError(f'{s["config_file"]}: tag {s["tag"]} but run.segment_start {s["cfg"]["run.segment_start"]}')
         bad = _differs(segs[0]['cfg'], s['cfg'], SEGMENT_FREE_PREFIX, SEGMENT_FREE_KEYS)
+        if not allow_mixed_git and s['cfg'].get('run.git') != segs[0]['cfg'].get('run.git'):
+            bad.append('run.git')
         if bad:
             raise AnalysisError(f'{s["config_file"]} differs from run_config.txt in ' +
-                                ', '.join(f'{x} ({segs[0]["cfg"].get(x)} vs {s["cfg"].get(x)})' for x in bad))
+                                ', '.join(f'{x} ({segs[0]["cfg"].get(x)} vs {s["cfg"].get(x)})' for x in bad) +
+                                ('; launches of another commit: --allow-mixed-git' if 'run.git' in bad else ''))
         prev = segs[k - 1]
         if s['start'] > prev['end'] + TOL_T:
             raise AnalysisError(f'gap between launches: {prev["cfg"]["run.segment_start"]} ends at '
@@ -725,7 +847,9 @@ def read_field_records(segs, kind, name, mesh, ops=('mean',), want_float64=True,
         freq, unit, op, _ = ent[name]
         if op not in ops:
             raise AnalysisError(f'{where}: {name} has op {op}, expected {ops}')
-        st = cc.field_stores(out_dir, name)
+        st = _stores_or_none(out_dir, name, k, segs, notes, kind)
+        if not st:
+            continue
         for p in st:
             dt = json.load(open(os.path.join(p, name, '.zarray')))['dtype']
             if want_float64 and np.dtype(dt) != np.float64:
@@ -759,8 +883,25 @@ def read_field_records(segs, kind, name, mesh, ops=('mean',), want_float64=True,
         t1s.append(time)
         rec_store.append(rs)
         stores.extend(os.path.realpath(p) for p in st)
+    if not datas:
+        raise AnalysisError(f'{name}: no {kind} store in any launch')
     return dict(data=np.concatenate(datas, axis=0), t_start=np.concatenate(t0s), t_end=np.concatenate(t1s),
                 lon=lon, lat=lat, dims=dims, stores=stores, notes=notes, rec_store=np.concatenate(rec_store))
+
+
+def _stores_or_none(out_dir, name, k, segs, notes, kind):
+    """the stores of a field in the output folder of launch k; none in the last launch is a note (it
+    has not written yet), none in an earlier launch a refusal"""
+    try:
+        return cc.field_stores(out_dir, name)
+    except FileNotFoundError:
+        s = segs[k]
+        if k + 1 < len(segs):
+            raise AnalysisError(f'{out_dir}: no {name} store, but a later launch exists (launch '
+                                f'{s["cfg"]["run.segment_start"]} must have written its {kind} records)') from None
+        notes.append(f'{name}: no store of the last launch {s["cfg"]["run.segment_start"]} in {out_dir} '
+                     f'(not written yet)')
+        return []
 
 
 def snapshot_index(segs, name):
@@ -778,7 +919,7 @@ def snapshot_index(segs, name):
         exp = cc.expected_times(s['cfg'], freq, unit)
         exp = exp[exp <= s['limit'] + TOL_T]
         got, dropped = [], 0
-        for p in cc.field_stores(s['snap'], name):
+        for p in _stores_or_none(s['snap'], name, k, segs, notes, 'snapshot'):
             t = cc.decode_times(p)
             got.extend((p, i, float(x)) for i, x in enumerate(t) if x <= s['limit'] + TOL_T)
             dropped += int(np.count_nonzero(t > s['limit'] + TOL_T))

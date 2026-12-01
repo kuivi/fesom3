@@ -1,7 +1,11 @@
 """Synthetic channel runs for the analysis tests: a tiny periodic lon/lat quad mesh, a
 fesom.mesh.diag.zarr, run_config files and uncompressed Zarr v2 stores in the layout fesom_channel
 writes (one store per field and year, time counted from the store's own year), with moments whose
-window means, variances and covariances are known in closed form."""
+window means, variances and covariances are known in closed form.
+
+The rows are unequally spaced (nodal areas differ by row) and every field depends on latitude inside
+the band, so an area weight that is wrong changes the profiles. Node longitudes carry a +-1e-14 jitter
+around the 0.25-deg bin edges, as the model's stores do (a column must not change bins by roundoff)."""
 import json
 import os
 
@@ -10,10 +14,14 @@ import numpy as np
 import chan_analysis as ca
 
 L = 4.0                         # period [deg]
-NX = 16                         # columns: dlon 0.25 = the bin width, one node column per bin
-LAT0, NY, DLAT = 30.0, 13, 0.25  # rows 30.00 .. 33.00
-LAT_S, LAT_N = LAT0, LAT0 + (NY - 1) * DLAT
-RELAX = 0.5                     # relaxation width [deg]: band 30.5 .. 32.5
+NX = 16                         # columns: dlon 0.25 = the bin width, one node column per bin (on its west edge)
+LAT0, DLAT = 30.0, 0.25         # (uniform rows for grid_mesh callers that ask for them)
+LATS = np.array([30.0, 30.25, 30.5, 30.6, 30.9, 31.4, 31.6, 32.1, 32.5, 32.75, 33.0])   # unequal rows
+NY = LATS.size
+LAT_S, LAT_N = float(LATS[0]), float(LATS[-1])
+RELAX = 0.5                     # relaxation width [deg]: band 30.5 .. 32.5 (7 rows)
+LAT_C = 31.5                    # the latitude about which fields vary
+JITTER = 1e-14                  # [deg] roundoff of the stored longitudes
 ZBAR = np.array([0.0, -10.0, -30.0, -60.0])
 NL = ZBAR.size
 G, RHO0, ALPHA, TREF = 9.81, 1030.0, 2.5e-4, 20.0
@@ -21,10 +29,16 @@ DT = 86400.0
 SNAP_DAYS = 73
 
 
-def grid_mesh(nx=NX, ny=NY, dlon=L / NX, lat0=LAT0, dlat=DLAT):
-    """nodes row by row from the south, quads SW NW NE SE, periodic in lon"""
-    lon = np.tile(np.arange(nx) * dlon, ny)
-    lat = np.repeat(lat0 + np.arange(ny) * dlat, nx)
+def grid_mesh(nx=NX, ny=NY, dlon=L / NX, lat0=LAT0, dlat=DLAT, lats=None, jitter=0.0):
+    """nodes row by row from the south, quads SW NW NE SE, periodic in lon; rows at `lats` when
+    given (else lat0 + j dlat); longitudes shifted by +-jitter in a checkerboard"""
+    if lats is not None:
+        ny = len(lats)
+    else:
+        lats = lat0 + np.arange(ny) * dlat
+    i, j = np.meshgrid(np.arange(nx), np.arange(ny))
+    lon = (i * dlon + jitter * (-1.0) ** (i + j)).ravel()
+    lat = np.repeat(np.asarray(lats, dtype=np.float64), nx)
     el = []
     for j in range(ny - 1):
         for i in range(nx):
@@ -40,6 +54,9 @@ def grid_mesh(nx=NX, ny=NY, dlon=L / NX, lat0=LAT0, dlat=DLAT):
 
 
 def mesh_object(period=L, **kw):
+    """the test mesh (default: the unequal rows LATS with the longitude jitter)"""
+    if not kw:
+        kw = dict(lats=LATS, jitter=JITTER)
     lon, lat, el, ed = grid_mesh(**kw)
     cx, cy, area, wk = ca._elem_geometry(lon, lat, el, period, ca.R_EARTH)
     na = np.zeros(lon.size)
@@ -101,32 +118,33 @@ def moments(m, y):
     """{name: array} of the yearly means of year y; 3-D (nlev, nh)"""
     lw = 2 * np.pi * m.lon / L
     le = 2 * np.pi * m.elem_lon / L
+    pn, pe = m.lat - LAT_C, m.elem_lat - LAT_C                        # latitude dependence in the band
     zn, ze = zone(m.lat), zone(m.elem_lat)
     k1 = np.arange(NL - 1)[:, None] + 1.0
     kv = np.arange(NL)[:, None] + 1.0
     out = {}
-    a = 20.0 + 0.1 * y * np.cos(lw) + 0.5 * k1 + 100.0 * zn          # <T>_y
-    s = 0.2 + 0.05 * y + 0.1 * np.sin(lw) * k1 / 3                   # within-year std of T
+    a = 20.0 + 0.1 * y * np.cos(lw) + 0.5 * k1 + 0.8 * pn + 100.0 * zn            # <T>_y
+    s = 0.2 + 0.05 * y + 0.1 * np.sin(lw) * k1 / 3 + 0.04 * (pn + 1.5)          # within-year std of T
     out['temp'] = a
     out['temp2'] = a ** 2 + s ** 2
-    b = 1e-5 * (y - 3) * np.sin(lw) * k1 + 1e-3 * zn                 # <w_mid>_y
-    c = 1e-6 * (1 + 0.1 * y) * (1 + np.cos(lw)) * k1                 # within-year cov(T, w_mid)
+    b = 1e-5 * (y - 3) * np.sin(lw) * k1 + 2e-6 * pn + 1e-3 * zn               # <w_mid>_y
+    c = 1e-6 * (1 + 0.1 * y) * (1 + np.cos(lw)) * k1 * (1 + 0.3 * pn)          # within-year cov(T, w_mid)
     out['wmid'] = b
     out['twmid'] = a * b + c
-    bw = 2e-5 * y * np.cos(lw) * kv + 1e-3 * zn                      # <w>_y on levels
-    sw = 1e-4 * (1 + 0.2 * y) * (1 + 0.5 * np.sin(lw)) * kv
+    bw = 2e-5 * y * np.cos(lw) * kv + 5e-6 * pn * kv + 1e-3 * zn               # <w>_y on levels
+    sw = 1e-4 * (1 + 0.2 * y) * (1 + 0.5 * np.sin(lw)) * kv * (1 + 0.2 * pn)
     out['w'] = bw
     out['w2'] = bw ** 2 + sw ** 2
-    z = 1e-5 * y * np.sin(lw) * k1
-    sz = 2e-5 * (1 + 0.1 * y) * (2 + np.cos(lw)) * k1
+    z = 1e-5 * y * np.sin(lw) * k1 + 3e-6 * pn
+    sz = 2e-5 * (1 + 0.1 * y) * (2 + np.cos(lw)) * k1 * (1 + 0.1 * pn)
     out['zeta'] = z
     out['zeta2'] = z ** 2 + sz ** 2
-    out['ssh'] = 0.1 * y * np.cos(lw) + 5.0 * zn
-    out['ssh2'] = out['ssh'] ** 2 + (0.05 * (1 + 0.1 * y) * (2 + np.sin(lw))) ** 2
-    u = 0.1 * y * np.cos(le) * k1 + 10.0 * ze
-    su = 0.05 * (1 + 0.1 * y) * (2 + np.sin(le)) * k1
-    v = -0.05 * y * np.sin(le) * k1
-    sv = 0.03 * (1 + 0.2 * y) * (2 + np.cos(le)) * k1
+    out['ssh'] = 0.1 * y * np.cos(lw) + 0.05 * pn + 5.0 * zn
+    out['ssh2'] = out['ssh'] ** 2 + (0.05 * (1 + 0.1 * y) * (2 + np.sin(lw)) * (1 + 0.2 * pn)) ** 2
+    u = 0.1 * y * np.cos(le) * k1 + 0.2 * pe * k1 + 10.0 * ze
+    su = 0.05 * (1 + 0.1 * y) * (2 + np.sin(le)) * k1 * (1 + 0.2 * pe)
+    v = -0.05 * y * np.sin(le) * k1 + 0.03 * pe
+    sv = 0.03 * (1 + 0.2 * y) * (2 + np.cos(le)) * k1 * (1 + 0.1 * pe)
     out['u'], out['u2'] = u, u ** 2 + su ** 2
     out['v'], out['v2'] = v, v ** 2 + sv ** 2
     return out
@@ -144,7 +162,18 @@ def expected(m, years):
                 eke=0.5 * (var('u', 'u2') + var('v', 'v2')),
                 R_eddy=c * (mean['twmid'] - mean['temp'] * mean['wmid']),
                 R_ref=c * (mean['twmid'] - TREF * mean['wmid']),
-                R_diff=c * (mean['temp'] - TREF) * mean['wmid'], wmean=mean['w'])
+                R_diff=c * (mean['temp'] - TREF) * mean['wmid'], wmean=mean['w'], u=mean['u'])
+
+
+def snap_field(m, y, day):
+    """the w snapshot of model year y, day of year `day` (nlev, n), as stored (float32): an eddy-scale
+    part that moves and a checkerboard part (grid-scale), both varying with latitude"""
+    i = np.round(m.lon / (L / NX)).astype(int)
+    j = np.searchsorted(LATS, m.lat - 1e-9)                          # the row (LATS meshes)
+    kv = np.arange(NL)[:, None] + 1.0
+    f = (1e-4 * np.cos(2 * np.pi * 3 * m.lon / L + 0.7 * day + y) * (1 + 0.3 * (m.lat - LAT_C)) * kv
+         + 3e-5 * (-1.0) ** (i + j) * np.sin(0.3 * day + y) * kv)
+    return f.astype(np.float32)
 
 
 DIMS = {'ssh': ['time', 'nod2'], 'ssh2': ['time', 'nod2'], 'w': ['time', 'nz', 'nod2'], 'w2': ['time', 'nz', 'nod2'],
@@ -187,23 +216,29 @@ def config_text(run, start, nsteps, resumed, tag, mesh_dir, m, extra=None):
     return ''.join(f'{k} = {v}\n' for k, v in d.items())
 
 
-def make_run(root, launches=((1, 2), (3, 5)), died=False, extra_second=None, snap=True, stores=True):
+def snap_days():
+    return list(range(SNAP_DAYS, 366, SNAP_DAYS))
+
+
+def make_run(root, launches=((1, 2), (3, 5)), died=False, extra_second=None, snap=True, stores=True, extra_all=None,
+             meta='name: synth\nmesh: uniform periodic quad channel, all quads\n'):
     """A run folder under root with one launch per (first year, last year); died=True: the first
-    launch was planned one year longer and wrote snapshots into that year before it died (no mean)."""
+    launch was planned one year longer and wrote snapshots into that year before it died (no mean).
+    extra_all: run_config entries of every launch; extra_second: of the resumed launches."""
     m = mesh_object()
     run = os.path.join(root, 'run')
     mesh_dir = os.path.join(root, 'mesh')
     os.makedirs(run)
     os.makedirs(mesh_dir)
     with open(os.path.join(mesh_dir, 'meta.txt'), 'w') as f:
-        f.write('name: synth\nmesh: uniform periodic quad channel, all quads\n')
+        f.write(meta)
     write_diag(run, m)
-    rng = np.random.default_rng(1)
     for k, (y0, y1) in enumerate(launches):
         tag = None if k == 0 else f'{y0:04d}.001.00000'
         nyears = y1 - y0 + 1 + (1 if (died and k == 0) else 0)
-        txt = config_text(run, f'{y0:04d}.001.00000', int(nyears * 365), k > 0, tag, mesh_dir, m,
-                          extra_second if k > 0 else None)
+        extra = dict(extra_all or {})
+        extra.update((extra_second or {}) if k > 0 else {})
+        txt = config_text(run, f'{y0:04d}.001.00000', int(nyears * 365), k > 0, tag, mesh_dir, m, extra)
         with open(os.path.join(run, 'run_config.txt' if k == 0 else f'run_config_r{tag}.txt'), 'w') as f:
             f.write(txt)
         sfx = '' if k == 0 else f'_r{tag}'
@@ -219,9 +254,9 @@ def make_run(root, launches=((1, 2), (3, 5)), died=False, extra_second=None, sna
         if snap:
             last = y1 + (1 if (died and k == 0) else 0)
             for y in range(y0, last + 1):
-                days = [d for d in range(SNAP_DAYS, 366, SNAP_DAYS)]
+                days = snap_days()
                 if died and k == 0 and y == last:
                     days = days[:2]                                   # died in its last year
-                data = np.stack([1e-4 * rng.standard_normal((NL, m.n)) for _ in days])
-                _store(osn, 'w', y, [d * DT for d in days], data.astype(np.float32), m, prec=4)
+                data = np.stack([snap_field(m, y, d) for d in days])
+                _store(osn, 'w', y, [d * DT for d in days], data, m, prec=4)
     return run, m

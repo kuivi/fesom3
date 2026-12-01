@@ -44,12 +44,19 @@ def _fmt_strips(strips):
     return '; '.join(f'{a:g} {b:g}' for a, b in strips)
 
 
+NOISE_FIELDS = ('wmean', 'wstd', 'wsnap')
+NOISE_STATS = ('fine', 'coarse', 'h_fine_km', 'h_coarse_km', 'exponent', 'frames_max_excess', 'band_max_excess')
+
+
 def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_margin=1.0, snapshots=True,
-            snap_stride=1, fine_lon=None, fine_lat=None, eddy_wavelength=4.0, log=print):
-    """Returns (variables {name: (dims, array, attrs)}, global attrs, coords, map fields)."""
+            snap_stride=1, fine_lon=None, fine_lat=None, eddy_wavelength=4.0, log=print, regions_from=None,
+            allow_mixed_git=False):
+    """Returns (variables {name: (dims, array, attrs)}, global attrs, coords, map fields).
+    regions_from: a mesh folder whose meta.txt defines the fine / coarse parts and the frames instead
+    of the run's own mesh (to measure a uniform run over the strips of a transition mesh)."""
     t_begin = time.time()
     run_dir = os.path.realpath(run_dir)
-    segs = ca.find_segments(run_dir)
+    segs = ca.find_segments(run_dir, allow_mixed_git)
     cfg = segs[0]['cfg']
     P = float(cfg['grid.cyclic_deg'])
     lat_s, lat_n = float(cfg['grid.lat_s']), float(cfg['grid.lat_n'])
@@ -67,6 +74,12 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         if key in cfg and int(cfg[key]) != val:
             raise ca.AnalysisError(f'{key} = {cfg[key]} in run_config but {val} in {mesh.source}')
     meta = ca.read_meta(cfg['mesh.path'])
+    if regions_from:
+        rmeta = ca.read_meta(regions_from)
+        if rmeta['kind'] == 'unknown':
+            raise ca.AnalysisError(f'--regions-from {regions_from}: no meta.txt that names a fine part')
+    else:
+        rmeta = meta
     lev = level_choice(mesh)
     log(f'analyse_run: {run_dir}: {len(segs)} launch(es), mesh {meta.get("name")} ({meta["kind"]}), '
         f'{mesh.n} nodes, period {P:g} deg, window years {y0}-{y1}')
@@ -77,12 +90,17 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
     band = ca.band_mask(mesh.lat, lat_s, lat_n, width)
     ilon = np.where(band, lb.index(lon_w), -1)
     ilat = np.where(band, latb.index(mesh.lat), -1)
-    fine = ca.fine_mask(lon_w, mesh.lat, meta, band, fine_margin, fine_lon, fine_lat)
-    coarse = ca.coarse_mask(lon_w, mesh.lat, meta, band, fine_margin)
+    fine = ca.fine_mask(lon_w, mesh.lat, rmeta, band, fine_margin, fine_lon, fine_lat)
+    coarse = ca.coarse_mask(lon_w, mesh.lat, rmeta, band, fine_margin)
+    frames = ca.frames_mask(band, fine, coarse)
     band_e = ca.band_mask(mesh.elem_lat, lat_s, lat_n, width)
     ilon_e = np.where(band_e, lb.index(mesh.elem_lon), -1)
-    fine_e = ca.fine_mask(mesh.elem_lon, mesh.elem_lat, meta, band_e, fine_margin, fine_lon, fine_lat)
-    coarse_e = ca.coarse_mask(mesh.elem_lon, mesh.elem_lat, meta, band_e, fine_margin)
+    fine_e = ca.fine_mask(mesh.elem_lon, mesh.elem_lat, rmeta, band_e, fine_margin, fine_lon, fine_lat)
+    coarse_e = ca.coarse_mask(mesh.elem_lon, mesh.elem_lat, rmeta, band_e, fine_margin)
+    frames_e = ca.frames_mask(band_e, fine_e, coarse_e)
+    # the profile axis across the frames: latitude for a zonal frame, else longitude
+    paxis = 'lat' if rmeta['strips_lat'] else 'lon'
+    bin_cls = {'': ca.bin_classes(ilon, lb.n, fine, coarse), '_lat': ca.bin_classes(ilat, latb.n, fine, coarse)}
 
     # ---- moments over the window -------------------------------------------------------------
     M, window, stores, negs = {}, None, [], {}
@@ -179,6 +197,9 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         raise ca.AnalysisError('the noise metric is implemented for a flat bottom only (all columns full)')
     W = ca.neighbour_weights(mesh.edges, mesh.nod_area, mesh.n)
     a = mesh.nod_area
+    hkm = ca.neighbour_distance(W, mesh.lon, mesh.lat, P, r_earth) / 1e3
+    h_prof = {'': ca.bin_mean(hkm, a, ilon, lb.n), '_lat': ca.bin_mean(hkm, a, ilat, latb.n)}
+    noise_mid = np.full((len(NOISE_FIELDS), len(NOISE_STATS)), np.nan)
 
     def put_noise(tag, p, bins_tag, desc):
         dim = 'lon' if bins_tag == '' else 'lat'
@@ -186,6 +207,21 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
             f'grid-scale noise of {desc}: residual RMS / field RMS in the fine part')
         put(f'noise_rel_{tag}{bins_tag}', ('nz', dim), p['noise_rel'], '1',
             f'grid-scale noise of {desc}: residual RMS / residual RMS in the fine part')
+        put(f'noise_local_{tag}{bins_tag}', ('nz', dim), p['noise_local'], '1',
+            f'grid-scale noise of {desc}: residual RMS / field RMS in the same bin')
+        fb, cb, xb = bin_cls[bins_tag]
+        e = ca.plateau_expectation(p['noise_local'], h_prof[bins_tag], fb, cb)
+        put(f'noise_expect_{tag}{bins_tag}', ('nz', dim), e['expect'], '1',
+            f'expected noise_local of {desc} from the fine and coarse plateaus, power law in h')
+        put(f'noise_excess_{tag}{bins_tag}', ('nz', dim), e['excess'], '1',
+            f'noise_local / noise_expect of {desc}: 1 = no transition effect')
+        if (dim == 'lat') == (paxis == 'lat'):
+            ex = e['excess'][LM]
+            st = dict(fine=e['n_fine'][LM], coarse=e['n_coarse'][LM], h_fine_km=e['h_fine'], h_coarse_km=e['h_coarse'],
+                      exponent=e['exponent'][LM],
+                      frames_max_excess=np.nanmax(ex[xb]) if np.any(xb & np.isfinite(ex)) else np.nan,
+                      band_max_excess=np.nanmax(ex) if np.any(np.isfinite(ex)) else np.nan)
+            noise_mid[NOISE_FIELDS.index(tag)] = [st[k] for k in NOISE_STATS]
         if bins_tag == '':
             put(f'rms_resid_{tag}', ('nz', 'lon'), p['rms_resid'], 'm/s', f'residual RMS of {desc}')
             put(f'rms_field_fine_{tag}', ('nz',), p['rms_field_fine'], 'm/s', f'RMS of {desc} in the fine part')
@@ -224,7 +260,10 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         log(f'analyse_run: {snap_info["n"]} w snapshots ({time.time() - t_begin:.1f} s)')
 
     # ---- the mesh's own baseline (analytic smooth fields) ----------------------------------------
-    b = ca.mesh_baseline(mesh, lat_s, lat_n, width, meta, lb, latb, fine_margin, eddy_wavelength, r_earth,
+    put('noise_mid', ('noise_field', 'noise_stat'), noise_mid, 'mixed',
+        f'noise_local at mid-depth ({dv[LM]:g} m) along {paxis}: medians over the fine / coarse bins, their h [km], '
+        f'the exponent p of the power law, the largest excess over the expectation in the frames and in the band')
+    b = ca.mesh_baseline(mesh, lat_s, lat_n, width, rmeta, lb, latb, fine_margin, eddy_wavelength, r_earth,
                          fine_lon, fine_lat)
     for btag, dim in (('', 'lon'), ('_lat', 'lat')):
         t = 'lon' if btag == '' else 'lat'
@@ -243,18 +282,20 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
           ('std_w_mid', std_w[LM], wv[LM], 'n'), ('std_zeta_surf', std_zeta[L], wl[L], 'n'),
           ('eke_surf', eke[L], we, 'e'), ('eke_mid', eke[S], we, 'e'), ('mean_u_surf', M['u'][L], we, 'e'),
           ('R_ref_vint', vint(R_ref), a, 'n'), ('R_eddy_vint', vint(R_eddy), a, 'n')]
-    regions = ['band', 'fine', 'coarse']
-    summ = np.full((len(qn), 3), np.nan)
+    regions = ['band', 'fine', 'coarse', 'frames']
+    summ = np.full((len(qn), len(regions)), np.nan)
     for i, (_, x, w, kind) in enumerate(qn):
-        masks = (band, fine, coarse) if kind == 'n' else (band_e, fine_e, coarse_e)
+        masks = (band, fine, coarse, frames) if kind == 'n' else (band_e, fine_e, coarse_e, frames_e)
         for j, m in enumerate(masks):
             if m is not None and m.any():
                 summ[i, j] = ca.region_mean(x, w, m)
     put('summary', ('quantity', 'region'), summ, 'mixed',
-        'area means of quantities over the band (relaxation zones excluded), the fine part, the coarse part')
+        'area means of quantities over the band (relaxation zones excluded), the fine part, the coarse part, '
+        'the frames with their margins')
 
     coords = dict(lon=lb.centres, lon_bnds=lb.edges, lat=latb.centres, lat_bnds=latb.edges,
-                  nz1=dl, nz=dv, quantity=[q[0] for q in qn], region=regions)
+                  nz1=dl, nz=dv, quantity=[q[0] for q in qn], region=regions, noise_field=list(NOISE_FIELDS),
+                  noise_stat=list(NOISE_STATS))
     segtxt = '\n'.join(f'{s["cfg"]["run.segment_start"]} nsteps {s["cfg"]["time.nsteps"]} '
                        f'git {s["cfg"].get("run.git", "?")} {s["config_file"]}' for s in segs)
     gits = sorted(set(s['cfg'].get('run.git', 'unknown') for s in segs))
@@ -267,12 +308,17 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
                                  for a0, a1, d in zip(window['t0'], window['t1'], window['days'])),
         window_partial_allowed=int(bool(allow_partial)),
         snapshots_w=f'{snap_info["n"]} snapshots {snap_info["first"]} .. {snap_info["last"]} (stride {snap_stride})',
+        snapshots_n=int(snap_info['n']), snapshots_stride=int(snap_stride) if snapshots else 0,
         input_stores='\n'.join(stores), mesh_source=mesh.source, mesh_path=cfg['mesh.path'],
         mesh_name=meta.get('name', ''), mesh_kind=meta['kind'], mesh_meta=meta.get('text', ''),
-        strips_lon=_fmt_strips(meta['strips_lon']), strips_lat=_fmt_strips(meta['strips_lat']),
-        fine_region=(f'lon {fine_lon or meta.get("fine_lon")} lat {fine_lat or meta.get("fine_lat")} '
-                     f'margin {fine_margin:g} deg, inside the band; {int(fine.sum())} nodes'),
-        coarse_region=(f'{int(coarse.sum())} nodes' if coarse is not None else 'none (uniform mesh)'),
+        regions_from=os.path.realpath(regions_from) if regions_from else 'the run\'s own mesh',
+        regions_def=ca.regions_def(rmeta, fine_margin, fine_lon, fine_lat),
+        strips_lon=_fmt_strips(rmeta['strips_lon']), strips_lat=_fmt_strips(rmeta['strips_lat']),
+        fine_region=(f'{ca.regions_def(rmeta, fine_margin, fine_lon, fine_lat)}; inside the band; '
+                     f'{int(fine.sum())} nodes'),
+        coarse_region=(f'{int(coarse.sum())} nodes' if coarse is not None else 'none (no frames)'),
+        frames_region=(f'{int(frames.sum())} nodes' if frames is not None else 'none (no frames)'),
+        noise_profile_axis=paxis, run_git_mixed_allowed=int(bool(allow_mixed_git)),
         cyclic_deg=P, lat_s=lat_s, lat_n=lat_n, relax_width_deg=width,
         band='lat_s + relax_width <= lat <= lat_n - relax_width (relaxation zones excluded)',
         bin_width_deg=bin_width, g=ca.G, rho0=rho0, eos_alpha=alpha, eos_tref=tref, eos_mode=eos_mode,
@@ -288,7 +334,7 @@ def analyse(run_dir, years='2-5', allow_partial=False, bin_width=0.25, fine_marg
         analysis_code=ca.code_version(), created=ca.now_utc(), command=' '.join(sys.argv),
     )
     maps = dict(mesh=mesh, lon_w=lon_w, std_ssh=std_ssh, eke_surf=eke[L], wmean_mid=M['w'][LM], wstd_mid=std_w[LM],
-                w_snap_mid=w_snap_mid, depth_mid=float(dv[LM]), meta=meta, lat_s=lat_s, lat_n=lat_n, width=width)
+                w_snap_mid=w_snap_mid, depth_mid=float(dv[LM]), meta=rmeta, lat_s=lat_s, lat_n=lat_n, width=width)
     log(f'analyse_run: done ({time.time() - t_begin:.1f} s)')
     return V, attrs, coords, maps
 
@@ -302,7 +348,9 @@ def write_netcdf(path, V, attrs, coords):
                           nz1=('nz1', coords['nz1'], dict(units='m', long_name='depth of layer middles', positive='down')),
                           nz=('nz', coords['nz'], dict(units='m', long_name='depth of levels', positive='down')),
                           quantity=('quantity', np.array(coords['quantity'], dtype=object)),
-                          region=('region', np.array(coords['region'], dtype=object)))
+                          region=('region', np.array(coords['region'], dtype=object)),
+                          noise_field=('noise_field', np.array(coords['noise_field'], dtype=object)),
+                          noise_stat=('noise_stat', np.array(coords['noise_stat'], dtype=object)))
     ds['lon_bnds'] = (('lon', 'two'), np.stack([coords['lon_bnds'][:-1], coords['lon_bnds'][1:]], axis=1))
     ds['lat_bnds'] = (('lat', 'two'), np.stack([coords['lat_bnds'][:-1], coords['lat_bnds'][1:]], axis=1))
     for k, (dims, arr, at) in V.items():
@@ -395,7 +443,9 @@ def plot_maps(path, maps, title):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('run_dir')
-    ap.add_argument('--years', default='2-5', help='model years of the window, N or N-M (default 2-5)')
+    ap.add_argument('--years', default='2-5',
+                    help='window in absolute model years as the model clock counts them (the cold start begins '
+                         'year 1), N or N-M (default 2-5)')
     ap.add_argument('--allow-partial-window', action='store_true',
                     help='accept a window that the records do not cover completely (the covered days are recorded)')
     ap.add_argument('--outdir', default='.', help='output folder (default: the working directory)')
@@ -407,6 +457,11 @@ def main(argv=None):
                     help='fine part in longitude (overrides meta.txt)')
     ap.add_argument('--fine-lat', type=float, nargs=2, metavar=('A', 'B'),
                     help='fine part in latitude (overrides meta.txt)')
+    ap.add_argument('--regions-from', metavar='MESH_DIR',
+                    help='take the fine / coarse parts and frames from this mesh\'s meta.txt (e.g. measure a uniform '
+                         'run over the strips of a transition mesh, so a comparison uses the same latitudes)')
+    ap.add_argument('--allow-mixed-git', action='store_true',
+                    help='accept resumed launches built from another commit (run.git differs between launches)')
     ap.add_argument('--eddy-wavelength', type=float, default=4.0, help='zonal wavelength [deg] of the analytic eddy field')
     ap.add_argument('--no-snapshots', action='store_true', help='skip the w snapshots')
     ap.add_argument('--snap-stride', type=int, default=1, help='use every n-th snapshot (default 1)')
@@ -427,7 +482,8 @@ def main(argv=None):
         V, attrs, coords, maps = analyse(a.run_dir, a.years, a.allow_partial_window, a.bin_width, a.fine_margin,
                                          not a.no_snapshots, a.snap_stride,
                                          tuple(a.fine_lon) if a.fine_lon else None,
-                                         tuple(a.fine_lat) if a.fine_lat else None, a.eddy_wavelength)
+                                         tuple(a.fine_lat) if a.fine_lat else None, a.eddy_wavelength,
+                                         regions_from=a.regions_from, allow_mixed_git=a.allow_mixed_git)
     except ca.AnalysisError as e:
         print(f'analyse_run: REFUSED {a.run_dir}: {e}')
         return 1
